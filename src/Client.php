@@ -40,7 +40,7 @@ use Panoptid\Argus\Transport\TransportInterface;
  */
 class Client
 {
-    public const VERSION = '1.0.0';
+    public const VERSION = '1.1.0';
 
     public const EVENT_OTP_SEND = 'otp.send';
     public const EVENT_LOGIN_ATTEMPT = 'auth.login_attempt';

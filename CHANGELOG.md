@@ -7,6 +7,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-21
+
 ### Added
 
 - `strictConfig` option of the Yii2 component and param of the Yii3 factory (default
@@ -31,13 +33,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   cache is logged and ignored.
 - Phone numbers written without `+` or `00` are read only in the known country
   (`phone_country_iso`, else `defaultCountryIso`): its trunk rule first, then digits
-  that already start with its calling code, then its calling code put in front, each
-  with a length check. Another country's calling code is never guessed: `2025550123`
-  with `US` is `+12025550123` (it was `+2025550123`, Egypt), `8123456789` with `ID` is
-  `+628123456789` (it was `+8123456789`, Japan). Digits that fit none of these
-  readings give no phone signals. Without a known country, digits are still read as
-  an international number. Some inputs therefore get a different E.164 form, and so
-  a different hash; with the Yii2 default `RU`, a foreign number typed without `+` no
+  that already start with its calling code (with a length check where fixed), then,
+  for countries with a fixed national length (NANP, Russia, Kazakhstan, India, Spain
+  and ~25 others — aligned with the Go and .NET SDKs), as a national number without
+  trunk prefix. Another country's calling code is never guessed: `2025550123` with
+  `US` is `+12025550123` (it was `+2025550123`, Egypt), `8123456789` with `ID` is
+  refused rather than read as Japan (`+81`). Digits that fit none of these readings
+  give no phone signals. Without a known country, digits are still read as an
+  international number. Some inputs therefore get a different E.164 form, and so a
+  different hash; with the Yii2 default `RU`, a foreign number typed without `+` no
   longer produces phone signals.
 - `phone_country_iso` is derived from the phone number first; the value passed by the
   caller is the fallback, as in the Go and .NET SDKs.
@@ -72,6 +76,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   URL before printing it.
 - GitHub Actions are pinned to full commit SHAs, and checkout does not persist the
   token.
+
+## [1.0.1] - 2026-12-20
+
+### Fixed
+
+- Cleaned up test hygiene literals in `tests/RepositoryHygieneTest.php`.
 
 ## [1.0.0] - 2026-12-20
 
@@ -133,5 +143,7 @@ First public release of `panoptid/argus-php`.
 - Secrets are redacted from logs, `var_dump()` output and, on PHP 8.2 and later,
   stack traces (`#[\SensitiveParameter]`).
 
-[Unreleased]: https://github.com/panoptid/argus-php/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/panoptid/argus-php/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/panoptid/argus-php/compare/v1.0.1...v1.1.0
+[1.0.1]: https://github.com/panoptid/argus-php/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/panoptid/argus-php/releases/tag/v1.0.0
