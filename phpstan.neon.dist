@@ -1,0 +1,12 @@
+parameters:
+    level: 8
+    phpVersion: 70400
+    paths:
+        - src
+        - config
+        - bin/argus-doctor
+    bootstrapFiles:
+        - vendor/yiisoft/yii2/Yii.php
+    # PHPDoc types describe intent; the code still validates what it receives at run time.
+    treatPhpDocTypesAsCertain: false
+    tmpDir: .phpstan.cache

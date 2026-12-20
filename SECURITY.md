@@ -1,0 +1,68 @@
+# Security policy
+
+## Supported versions
+
+| Version | Supported |
+|---|---|
+| 1.x | yes |
+
+Security fixes are released as patch versions of the latest minor release.
+
+## Reporting a vulnerability
+
+Please do **not** open a public issue for a security problem.
+
+Report it privately through GitHub: open the
+[Security tab](https://github.com/panoptid/argus-php/security) of this repository and
+choose "Report a vulnerability". If that form is not available to you, open a public
+issue that only asks for a private contact, without any detail of the problem.
+
+Include, as far as you can:
+
+- the SDK version, the PHP version and the framework in use;
+- what an attacker can do and what is needed to do it;
+- a minimal reproduction.
+
+Never include a real API key, HMAC secret, phone number or customer data. If a
+credential was exposed, rotate it first.
+
+You can expect an acknowledgement within three working days and a status update
+within ten. We will agree on a disclosure date with you and credit you in the release
+notes unless you prefer otherwise.
+
+## Scope
+
+In scope: this package, meaning the client, the Yii2 and Yii3 adapters and the
+`argus-doctor` command. Examples of what we want to hear about:
+
+- a way to make the SDK send or log a phone number, an account id, a device id, the
+  API key or the HMAC secret;
+- request smuggling, header injection or server-side request forgery through any
+  value a caller may pass;
+- a way to make the SDK follow a redirect, skip TLS verification or send the API key
+  to a host other than the configured endpoint;
+- a way to make a public method throw or block beyond its timeout, turning an Argus
+  outage into an outage of the application.
+
+Out of scope here: the Argus service itself and the PanoptID websites. Report those to
+PanoptID through your usual support contact.
+
+## What the SDK does to protect you
+
+- Identifiers are hashed on your server with HMAC-SHA256 and a secret only you hold.
+- HTTPS is mandatory (plain HTTP only for loopback addresses), certificates and host
+  names are always verified, TLS 1.2 is the minimum, redirects are never followed.
+- IP addresses are validated before they are placed in a URL; header values with
+  control characters are dropped; over-long or unsafe idempotency keys and event ids
+  are replaced by their SHA-256.
+- Secrets are masked in log records, in `var_dump()` output and, on PHP 8.2 and later,
+  in stack traces.
+
+## Your part
+
+- Keep `ARGUS_API_KEY` and `ARGUS_HMAC_SECRET` out of version control and out of logs.
+  In Yii2, add them to `maskVars` of every log target (see the README).
+- Generate the HMAC secret yourself, with at least 32 random bytes
+  (`openssl rand -hex 32`), and never share it, not even with PanoptID.
+- Pass the end user's real IP address, resolved through a trusted-proxy configuration,
+  never a client-supplied header taken at face value.

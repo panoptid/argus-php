@@ -1,0 +1,15 @@
+* text=auto eol=lf
+
+*.php diff=php
+bin/argus-doctor diff=php
+
+# Files left out of the archives Composer downloads (composer install --prefer-dist).
+/.editorconfig      export-ignore
+/.gitattributes     export-ignore
+/.github            export-ignore
+/.gitignore         export-ignore
+/CONTRIBUTING.md    export-ignore
+/phpstan.neon.dist  export-ignore
+/phpunit.xml.dist   export-ignore
+/tests              export-ignore
+/tools              export-ignore

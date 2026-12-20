@@ -1,0 +1,614 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Panoptid\Argus\Doctor;
+
+use Panoptid\Argus\CircuitBreaker\ApcuStateStore;
+use Panoptid\Argus\Client;
+use Panoptid\Argus\Config;
+use Panoptid\Argus\Crypto\EntityHasher;
+use Panoptid\Argus\Transport\CurlTransport;
+use Panoptid\Argus\Transport\Response;
+use Panoptid\Argus\Transport\TransportInterface;
+
+/**
+ * Preflight checks behind the `argus-doctor` command.
+ *
+ * It answers the questions that otherwise surface in production as silent fail-open:
+ * can this host reach Argus, how long does a cold request take from here and which
+ * timeouts follow from that, is the API key accepted, does hashing produce the
+ * documented value, and is the clock close enough to the server clock.
+ *
+ * @internal The command line is the supported interface; this class may change.
+ */
+final class Doctor
+{
+    public const OK = 'ok';
+    public const INFO = 'info';
+    public const WARN = 'warn';
+    public const FAIL = 'fail';
+
+    /**
+     * Golden vector of the hashing specification (see the README).
+     */
+    public const VECTOR_SECRET = 'argus-php-golden-test-secret';
+    public const VECTOR_PHONE = '+6281200000123';
+    public const VECTOR_HASH = 'v1:923fb98cfaf77595120b6d2b1fe09e6f1c58c322e5036ff330a9b3cb00fdd895';
+
+    /**
+     * Read-only route used for every network check. It writes nothing on the server.
+     */
+    public const PROBE_PATH = '/v1/netintel/8.8.8.8';
+
+    /**
+     * Argus rejects an evaluation whose timestamp is further than this from its clock.
+     */
+    public const MAX_CLOCK_SKEW_SECONDS = 300;
+
+    private const PROBE_CONNECT_TIMEOUT_MS = 5000;
+    private const PROBE_TIMEOUT_MS = 8000;
+
+    /**
+     * @var callable
+     */
+    private $transportFactory;
+
+    /**
+     * @var callable
+     */
+    private $clock;
+
+    /**
+     * @var callable
+     */
+    private $sleeper;
+
+    /**
+     * @param callable|null $transportFactory `function (): TransportInterface`, one cold transport per call.
+     * @param callable|null $clock `function (): int`, current Unix time.
+     * @param callable|null $sleeper `function (int $milliseconds): void`, pause between probes.
+     */
+    public function __construct(?callable $transportFactory = null, ?callable $clock = null, ?callable $sleeper = null)
+    {
+        $this->transportFactory = $transportFactory ?? static function (): TransportInterface {
+            return new CurlTransport(false);
+        };
+        $this->clock = $clock ?? static function (): int {
+            return time();
+        };
+        $this->sleeper = $sleeper ?? static function (int $milliseconds): void {
+            usleep($milliseconds * 1000);
+        };
+    }
+
+    /**
+     * Runs every check.
+     *
+     * @param array<string, mixed> $options baseUrl, apiKey, hmacSecret, hmacKeyVersion,
+     *                                      samples (int, 3..100) and network (bool).
+     *
+     * @return array{
+     *     version: string,
+     *     baseUrl: string,
+     *     checks: list<array{id: string, status: string, message: string}>,
+     *     recommendation: array{connectTimeoutMs: int, timeoutMs: int, eventsTimeoutMs: int}|null,
+     *     ok: bool
+     * }
+     */
+    public function run(
+        #[\SensitiveParameter]
+        array $options = []
+    ): array {
+        $baseUrl = is_string($options['baseUrl'] ?? null) && $options['baseUrl'] !== ''
+            ? $options['baseUrl']
+            : Config::DEFAULT_BASE_URL;
+        $apiKey = is_string($options['apiKey'] ?? null) ? trim($options['apiKey']) : '';
+        $hmacSecret = is_string($options['hmacSecret'] ?? null) ? $options['hmacSecret'] : '';
+        $keyVersion = is_string($options['hmacKeyVersion'] ?? null) && $options['hmacKeyVersion'] !== ''
+            ? $options['hmacKeyVersion']
+            : 'v1';
+        $samples = is_int($options['samples'] ?? null) ? max(3, min($options['samples'], 100)) : 20;
+        $network = ($options['network'] ?? true) !== false;
+
+        $checks = [];
+        $recommendation = null;
+
+        $checks[] = $this->checkPhp();
+        foreach ($this->checkCurl() as $check) {
+            $checks[] = $check;
+        }
+        $checks[] = $this->checkBreakerStore();
+        foreach ($this->checkHmac($hmacSecret, $keyVersion) as $check) {
+            $checks[] = $check;
+        }
+
+        // Validate the endpoint with the real rules, without requiring real credentials.
+        $normalizedBaseUrl = null;
+        try {
+            $config = new Config(
+                $apiKey !== '' ? $apiKey : 'doctor-placeholder-key',
+                'doctor-placeholder-secret',
+                ['baseUrl' => $baseUrl]
+            );
+            $normalizedBaseUrl = $config->getBaseUrl();
+            $checks[] = self::check('config', self::OK, 'Endpoint ' . $normalizedBaseUrl . ' is acceptable.');
+        } catch (\Throwable $e) {
+            $checks[] = self::check('config', self::FAIL, $e->getMessage());
+        }
+
+        if (!$network) {
+            $checks[] = self::check('network', self::INFO, 'Network checks skipped (--no-network).');
+        } elseif ($normalizedBaseUrl !== null && extension_loaded('curl')) {
+            $probe = $this->probe($normalizedBaseUrl, $apiKey, $samples);
+            foreach ($probe['checks'] as $check) {
+                $checks[] = $check;
+            }
+            $recommendation = $probe['recommendation'];
+        }
+
+        $ok = true;
+        foreach ($checks as $check) {
+            if ($check['status'] === self::FAIL) {
+                $ok = false;
+            }
+        }
+
+        return [
+            'version' => Client::VERSION,
+            'baseUrl' => $normalizedBaseUrl ?? $baseUrl,
+            'checks' => $checks,
+            'recommendation' => $recommendation,
+            'ok' => $ok,
+        ];
+    }
+
+    /**
+     * Derives timeouts from cold-connection measurements, in milliseconds.
+     *
+     * Each value is 1.5 times the 95th percentile, rounded up to 100 ms and never below
+     * the SDK default. The events timeout is at least twice the evaluation timeout: an
+     * outcome that times out while its evaluation succeeded looks like an OTP that was
+     * never verified, which distorts conversion-based rules.
+     *
+     * @param list<float> $tlsConnectMs Time until TLS is established, per sample.
+     * @param list<float> $totalMs Total request time, per sample.
+     *
+     * @return array{connectTimeoutMs: int, timeoutMs: int, eventsTimeoutMs: int}
+     */
+    public static function recommendTimeouts(array $tlsConnectMs, array $totalMs): array
+    {
+        $connect = max(
+            Config::DEFAULT_CONNECT_TIMEOUT_MS,
+            self::ceilTo(1.5 * self::percentile($tlsConnectMs, 95.0), 100)
+        );
+        $connect = min($connect, Config::MAX_TIMEOUT_MS);
+
+        $timeout = max(
+            Config::DEFAULT_TIMEOUT_MS,
+            self::ceilTo(1.5 * self::percentile($totalMs, 95.0), 100),
+            $connect + 200
+        );
+        $timeout = min($timeout, Config::MAX_TIMEOUT_MS);
+
+        $events = min(max(Config::DEFAULT_EVENTS_TIMEOUT_MS, 2 * $timeout), Config::MAX_TIMEOUT_MS);
+
+        return [
+            'connectTimeoutMs' => min($connect, $timeout),
+            'timeoutMs' => $timeout,
+            'eventsTimeoutMs' => $events,
+        ];
+    }
+
+    /**
+     * Nearest-rank percentile; 0.0 for an empty list.
+     *
+     * @param list<float> $values
+     */
+    public static function percentile(array $values, float $percent): float
+    {
+        $count = count($values);
+        if ($count === 0) {
+            return 0.0;
+        }
+        sort($values);
+        $rank = (int) ceil(($percent / 100.0) * $count);
+        $index = max(0, min($count - 1, $rank - 1));
+
+        return (float) $values[$index];
+    }
+
+    /**
+     * Classifies the difference between the local clock and the server clock.
+     *
+     * @return array{0: string, 1: string} Status and message.
+     */
+    public static function assessClockSkew(int $skewSeconds): array
+    {
+        $absolute = abs($skewSeconds);
+        $direction = $skewSeconds >= 0 ? 'ahead of' : 'behind';
+        $text = sprintf('This host is %d s %s the Argus server clock.', $absolute, $direction);
+
+        if ($absolute > self::MAX_CLOCK_SKEW_SECONDS) {
+            return [
+                self::FAIL,
+                $text . ' Evaluations are rejected beyond 5 minutes (422 out_of_range), which shows up as'
+                . ' silent fail-open. Synchronise the clock (NTP).',
+            ];
+        }
+        if ($absolute > 120) {
+            return [self::WARN, $text . ' The limit is 5 minutes: synchronise the clock (NTP) before it drifts further.'];
+        }
+
+        return [self::OK, $text . ' The limit is 5 minutes.'];
+    }
+
+    /**
+     * Renders a report for a terminal.
+     *
+     * @param array{
+     *     version: string,
+     *     baseUrl: string,
+     *     checks: list<array{id: string, status: string, message: string}>,
+     *     recommendation: array{connectTimeoutMs: int, timeoutMs: int, eventsTimeoutMs: int}|null,
+     *     ok: bool
+     * } $report
+     */
+    public static function render(array $report): string
+    {
+        $labels = [self::OK => '[ OK ]', self::INFO => '[INFO]', self::WARN => '[WARN]', self::FAIL => '[FAIL]'];
+        $lines = [];
+        $lines[] = 'PanoptID Argus doctor (panoptid/argus-php ' . $report['version'] . ')';
+        $lines[] = 'Endpoint: ' . $report['baseUrl'];
+        $lines[] = '';
+
+        $warnings = 0;
+        $failures = 0;
+        foreach ($report['checks'] as $check) {
+            if ($check['status'] === self::WARN) {
+                $warnings++;
+            } elseif ($check['status'] === self::FAIL) {
+                $failures++;
+            }
+            $lines[] = sprintf(
+                '%s %-11s %s',
+                $labels[$check['status']] ?? '[ ?? ]',
+                $check['id'],
+                $check['message']
+            );
+        }
+
+        if ($report['recommendation'] !== null) {
+            $lines[] = '';
+            $lines[] = 'Recommended timeouts for this host:';
+            $lines[] = '  connectTimeoutMs = ' . $report['recommendation']['connectTimeoutMs'];
+            $lines[] = '  timeoutMs        = ' . $report['recommendation']['timeoutMs'];
+            $lines[] = '  eventsTimeoutMs  = ' . $report['recommendation']['eventsTimeoutMs'];
+        }
+
+        $lines[] = '';
+        $lines[] = sprintf(
+            'Result: %s (%d failure(s), %d warning(s))',
+            $report['ok'] ? 'OK' : 'FAILED',
+            $failures,
+            $warnings
+        );
+
+        return implode("\n", $lines) . "\n";
+    }
+
+    /**
+     * @return array{id: string, status: string, message: string}
+     */
+    private function checkPhp(): array
+    {
+        $message = sprintf('PHP %s (%s)', PHP_VERSION, PHP_SAPI);
+        if (PHP_VERSION_ID < 70400) {
+            return self::check('php', self::FAIL, $message . ': PHP 7.4 or later is required.');
+        }
+
+        return self::check('php', self::OK, $message);
+    }
+
+    /**
+     * @return list<array{id: string, status: string, message: string}>
+     */
+    private function checkCurl(): array
+    {
+        $checks = [];
+        $missing = [];
+        foreach (['curl', 'json'] as $extension) {
+            if (!extension_loaded($extension)) {
+                $missing[] = 'ext-' . $extension;
+            }
+        }
+        if ($missing !== []) {
+            $checks[] = self::check('extensions', self::FAIL, 'Missing PHP extension(s): ' . implode(', ', $missing) . '.');
+
+            return $checks;
+        }
+
+        $version = curl_version();
+        $curlVersion = is_array($version) && is_string($version['version'] ?? null) ? $version['version'] : 'unknown';
+        $sslVersion = is_array($version) && is_string($version['ssl_version'] ?? null) ? $version['ssl_version'] : '';
+        $features = is_array($version) && is_int($version['features'] ?? null) ? $version['features'] : 0;
+
+        if ($sslVersion === '') {
+            $checks[] = self::check('extensions', self::FAIL, sprintf('curl %s is built without TLS support.', $curlVersion));
+
+            return $checks;
+        }
+        $checks[] = self::check('extensions', self::OK, sprintf('ext-curl (libcurl %s, %s), ext-json', $curlVersion, $sslVersion));
+
+        $tls13 = defined('CURL_SSLVERSION_TLSv1_3') && version_compare($curlVersion, '7.52.0', '>=');
+        $http2 = defined('CURL_VERSION_HTTP2') && ($features & CURL_VERSION_HTTP2) !== 0;
+        if (!defined('CURL_SSLVERSION_TLSv1_2')) {
+            $checks[] = self::check('tls', self::FAIL, 'This libcurl cannot require TLS 1.2. Upgrade libcurl.');
+        } else {
+            $checks[] = self::check(
+                'tls',
+                $tls13 ? self::OK : self::WARN,
+                sprintf(
+                    'TLS 1.2 minimum enforced; TLS 1.3 %s; HTTP/2 %s.',
+                    $tls13 ? 'supported' : 'not supported by this libcurl (one extra round trip per cold connection)',
+                    $http2 ? 'supported' : 'not supported'
+                )
+            );
+        }
+
+        if (CurlTransport::supportsPersistentShare()) {
+            $checks[] = self::check(
+                'keep-alive',
+                self::OK,
+                'Persistent cURL share handles available: connections survive between PHP-FPM requests.'
+            );
+        } else {
+            $checks[] = self::check(
+                'keep-alive',
+                self::INFO,
+                'PHP older than 8.5: every PHP-FPM request opens a new TCP and TLS connection.'
+                . ' The timeouts below account for that.'
+            );
+        }
+
+        return $checks;
+    }
+
+    /**
+     * @return array{id: string, status: string, message: string}
+     */
+    private function checkBreakerStore(): array
+    {
+        if (ApcuStateStore::isAvailable()) {
+            return self::check('breaker', self::OK, 'APCu is enabled: circuit breaker state is shared between requests.');
+        }
+
+        return self::check(
+            'breaker',
+            self::INFO,
+            'APCu is not enabled for this SAPI (' . PHP_SAPI . '). Under PHP-FPM, pass a PSR-16 or framework'
+            . ' cache to the client so that circuit breaker state survives between requests.'
+        );
+    }
+
+    /**
+     * @return list<array{id: string, status: string, message: string}>
+     */
+    private function checkHmac(
+        #[\SensitiveParameter]
+        string $hmacSecret,
+        string $keyVersion
+    ): array {
+        $checks = [];
+        try {
+            $actual = (new EntityHasher(self::VECTOR_SECRET, 'v1'))->hashPhone(self::VECTOR_PHONE);
+            $checks[] = hash_equals(self::VECTOR_HASH, $actual)
+                ? self::check('hmac', self::OK, 'HMAC-SHA256 test vector matches the specification.')
+                : self::check('hmac', self::FAIL, 'HMAC-SHA256 test vector does not match: hashing is broken on this host.');
+        } catch (\Throwable $e) {
+            $checks[] = self::check('hmac', self::FAIL, 'HMAC-SHA256 test vector could not be computed.');
+        }
+
+        if ($hmacSecret === '') {
+            $checks[] = self::check('hmac-secret', self::INFO, 'ARGUS_HMAC_SECRET is not set: secret checks skipped.');
+        } elseif (!EntityHasher::isValidKeyVersion($keyVersion)) {
+            $checks[] = self::check('hmac-secret', self::FAIL, 'ARGUS_HMAC_KEY_VERSION must match ^v[1-9][0-9]*$.');
+        } elseif (strlen($hmacSecret) < 32) {
+            $checks[] = self::check(
+                'hmac-secret',
+                self::WARN,
+                sprintf('ARGUS_HMAC_SECRET is only %d bytes long. Use at least 32 random bytes (openssl rand -hex 32).', strlen($hmacSecret))
+            );
+        } else {
+            $checks[] = self::check(
+                'hmac-secret',
+                self::OK,
+                sprintf('ARGUS_HMAC_SECRET is set (%d bytes), key version %s.', strlen($hmacSecret), $keyVersion)
+            );
+        }
+
+        return $checks;
+    }
+
+    /**
+     * Measures cold requests and checks the API key and the clock on the way.
+     *
+     * @return array{
+     *     checks: list<array{id: string, status: string, message: string}>,
+     *     recommendation: array{connectTimeoutMs: int, timeoutMs: int, eventsTimeoutMs: int}|null
+     * }
+     */
+    private function probe(
+        string $baseUrl,
+        #[\SensitiveParameter]
+        string $apiKey,
+        int $samples
+    ): array {
+        $headers = ['Accept' => 'application/json'];
+        if ($apiKey !== '') {
+            $headers['Authorization'] = 'Bearer ' . $apiKey;
+        }
+
+        $tlsConnect = [];
+        $tcpRoundTrip = [];
+        $total = [];
+        $statuses = [];
+        $errors = [];
+        $skew = null;
+
+        for ($i = 0; $i < $samples; $i++) {
+            if ($i > 0) {
+                ($this->sleeper)(150);
+            }
+            try {
+                $transport = ($this->transportFactory)();
+                $response = $transport instanceof TransportInterface
+                    ? $transport->request(
+                        'GET',
+                        $baseUrl . self::PROBE_PATH,
+                        $headers,
+                        null,
+                        self::PROBE_CONNECT_TIMEOUT_MS,
+                        self::PROBE_TIMEOUT_MS
+                    )
+                    : Response::transportError('transport factory returned no transport');
+            } catch (\Throwable $e) {
+                $response = Response::transportError('transport exception: ' . get_class($e));
+            }
+
+            if ($response->isTransportError()) {
+                $errors[] = $response->getError();
+                continue;
+            }
+
+            $statuses[] = $response->getStatusCode();
+            $timings = $response->getTimings();
+            $totalMs = (float) ($timings['total_ms'] ?? 0.0);
+            $connectMs = (float) ($timings['connect_ms'] ?? 0.0);
+            $appConnectMs = (float) ($timings['appconnect_ms'] ?? 0.0);
+            $nameLookupMs = (float) ($timings['namelookup_ms'] ?? 0.0);
+
+            if ($totalMs > 0.0) {
+                $total[] = $totalMs;
+                // Over plain HTTP (loopback) there is no TLS phase: fall back to the TCP connect time.
+                $tlsConnect[] = $appConnectMs > 0.0 ? $appConnectMs : $connectMs;
+                if ($connectMs > 0.0) {
+                    $tcpRoundTrip[] = max(0.0, $connectMs - $nameLookupMs);
+                }
+            }
+
+            $date = $response->getHeader('Date');
+            if ($date !== null) {
+                $serverTime = strtotime($date);
+                if ($serverTime !== false) {
+                    $skew = (int) ($this->clock)() - $serverTime;
+                }
+            }
+        }
+
+        $checks = [];
+        if ($statuses === []) {
+            $reason = $errors !== [] ? $errors[count($errors) - 1] : 'no response';
+            $checks[] = self::check(
+                'reachability',
+                self::FAIL,
+                sprintf('No HTTP response from %s in %d attempt(s): %s', $baseUrl, $samples, $reason)
+            );
+
+            return ['checks' => $checks, 'recommendation' => null];
+        }
+
+        $failed = count($errors);
+        $checks[] = self::check(
+            'reachability',
+            $failed === 0 ? self::OK : self::WARN,
+            sprintf(
+                '%d of %d cold request(s) answered%s.',
+                count($statuses),
+                $samples,
+                $failed === 0 ? '' : sprintf('; %d failed (last error: %s)', $failed, $errors[$failed - 1])
+            )
+        );
+
+        $recommendation = null;
+        if ($total !== []) {
+            $checks[] = self::check(
+                'latency',
+                self::INFO,
+                sprintf(
+                    'Cold request: connect+TLS p50 %.0f ms, p95 %.0f ms; total p50 %.0f ms, p95 %.0f ms; network round trip ~%.0f ms.',
+                    self::percentile($tlsConnect, 50.0),
+                    self::percentile($tlsConnect, 95.0),
+                    self::percentile($total, 50.0),
+                    self::percentile($total, 95.0),
+                    self::percentile($tcpRoundTrip, 50.0)
+                )
+            );
+            $recommendation = self::recommendTimeouts($tlsConnect, $total);
+        } else {
+            $checks[] = self::check('latency', self::WARN, 'The transport reported no timings; no timeout recommendation.');
+        }
+
+        $checks[] = $this->assessApiKey($apiKey !== '', $statuses);
+
+        if ($skew === null) {
+            $checks[] = self::check('clock', self::WARN, 'The server sent no usable Date header: clock skew not checked.');
+        } else {
+            [$status, $message] = self::assessClockSkew($skew);
+            $checks[] = self::check('clock', $status, $message);
+        }
+
+        return ['checks' => $checks, 'recommendation' => $recommendation];
+    }
+
+    /**
+     * @param list<int> $statuses
+     *
+     * @return array{id: string, status: string, message: string}
+     */
+    private function assessApiKey(bool $hasKey, array $statuses): array
+    {
+        $last = $statuses[count($statuses) - 1];
+
+        if (in_array(404, $statuses, true)) {
+            return self::check(
+                'api-key',
+                self::FAIL,
+                'The endpoint answered 404 for ' . self::PROBE_PATH . ': baseUrl does not point at an Argus API.'
+            );
+        }
+        if (!$hasKey) {
+            return self::check(
+                'api-key',
+                $last === 401 ? self::INFO : self::WARN,
+                $last === 401
+                    ? 'ARGUS_API_KEY is not set: the endpoint asks for one (401), as expected. Key check skipped.'
+                    : sprintf('ARGUS_API_KEY is not set and the endpoint answered %d instead of 401.', $last)
+            );
+        }
+        if (in_array(200, $statuses, true)) {
+            return self::check('api-key', self::OK, 'API key accepted (' . self::PROBE_PATH . ' answered 200).');
+        }
+        if ($last === 401 || $last === 403) {
+            return self::check('api-key', self::FAIL, sprintf('API key rejected (HTTP %d). Check ARGUS_API_KEY.', $last));
+        }
+        if ($last === 429) {
+            return self::check('api-key', self::WARN, 'The endpoint answered 429 (rate limited): key not verified. Retry later.');
+        }
+
+        return self::check('api-key', self::WARN, sprintf('Unexpected HTTP %d: key not verified.', $last));
+    }
+
+    /**
+     * @return array{id: string, status: string, message: string}
+     */
+    private static function check(string $id, string $status, string $message): array
+    {
+        return ['id' => $id, 'status' => $status, 'message' => $message];
+    }
+
+    private static function ceilTo(float $value, int $step): int
+    {
+        return (int) (ceil($value / $step) * $step);
+    }
+}

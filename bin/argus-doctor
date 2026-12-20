@@ -1,0 +1,116 @@
+#!/usr/bin/env php
+<?php
+
+/**
+ * argus-doctor: preflight checks for the PanoptID Argus PHP SDK.
+ *
+ * Run it on the host (and, ideally, as the user) that serves your PHP application:
+ *
+ *     ARGUS_API_KEY=... ARGUS_HMAC_SECRET=... vendor/bin/argus-doctor
+ *
+ * It only reads: the single route it calls, GET /v1/netintel/8.8.8.8, records nothing.
+ */
+
+declare(strict_types=1);
+
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
+    echo "argus-doctor must be run from the command line.\n";
+    exit(2);
+}
+
+(static function (array $argv): void {
+    $autoloaders = [];
+    if (isset($GLOBALS['_composer_autoload_path']) && is_string($GLOBALS['_composer_autoload_path'])) {
+        $autoloaders[] = $GLOBALS['_composer_autoload_path'];
+    }
+    $autoloaders[] = __DIR__ . '/../vendor/autoload.php';
+    $autoloaders[] = __DIR__ . '/../../../autoload.php';
+
+    $loaded = false;
+    foreach ($autoloaders as $autoloader) {
+        if (is_file($autoloader)) {
+            require_once $autoloader;
+            $loaded = true;
+            break;
+        }
+    }
+    if (!$loaded) {
+        // No Composer autoloader (a bare checkout): load the SDK classes directly.
+        spl_autoload_register(static function (string $class): void {
+            $prefix = 'Panoptid\\Argus\\';
+            if (strncmp($class, $prefix, strlen($prefix)) !== 0) {
+                return;
+            }
+            $file = __DIR__ . '/../src/' . str_replace('\\', '/', substr($class, strlen($prefix))) . '.php';
+            if (is_file($file)) {
+                require_once $file;
+            }
+        });
+    }
+
+    $usage = <<<'TXT'
+Usage: argus-doctor [options]
+
+Checks that this host can use PanoptID Argus and prints the timeouts to configure.
+
+Options:
+  --base-url=URL   Argus endpoint (default: ARGUS_BASE_URL or https://api.panoptid.online)
+  --samples=N      Number of cold requests to measure, 3..100 (default: 20)
+  --no-network     Run the local checks only
+  --json           Print the report as JSON
+  --help           Show this help
+
+Environment:
+  ARGUS_BASE_URL           Argus endpoint
+  ARGUS_API_KEY            API key to verify (never pass a secret as an argument)
+  ARGUS_HMAC_SECRET        HMAC secret to sanity-check; it is never printed or sent
+  ARGUS_HMAC_KEY_VERSION   Key version label (default: v1)
+
+Exit status: 0 when no check failed, 1 when at least one failed, 2 on a usage error.
+
+TXT;
+
+    $options = ['network' => true];
+    $json = false;
+    foreach (array_slice($argv, 1) as $argument) {
+        if ($argument === '--help' || $argument === '-h') {
+            fwrite(STDOUT, $usage);
+            exit(0);
+        }
+        if ($argument === '--json') {
+            $json = true;
+        } elseif ($argument === '--no-network') {
+            $options['network'] = false;
+        } elseif (strncmp($argument, '--base-url=', 11) === 0) {
+            $options['baseUrl'] = substr($argument, 11);
+        } elseif (strncmp($argument, '--samples=', 10) === 0 && preg_match('/\A[0-9]{1,3}\z/', substr($argument, 10)) === 1) {
+            $options['samples'] = (int) substr($argument, 10);
+        } else {
+            fwrite(STDERR, "Unknown or invalid option: {$argument}\n\n" . $usage);
+            exit(2);
+        }
+    }
+
+    $env = static function (string $name): string {
+        $value = $_ENV[$name] ?? $_SERVER[$name] ?? getenv($name);
+
+        return is_string($value) ? $value : '';
+    };
+
+    if (!isset($options['baseUrl']) || $options['baseUrl'] === '') {
+        $options['baseUrl'] = $env('ARGUS_BASE_URL');
+    }
+    $options['apiKey'] = $env('ARGUS_API_KEY');
+    $options['hmacSecret'] = $env('ARGUS_HMAC_SECRET');
+    $options['hmacKeyVersion'] = $env('ARGUS_HMAC_KEY_VERSION');
+
+    $report = (new \Panoptid\Argus\Doctor\Doctor())->run($options);
+
+    if ($json) {
+        fwrite(STDOUT, json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+    } else {
+        fwrite(STDOUT, \Panoptid\Argus\Doctor\Doctor::render($report));
+    }
+
+    exit($report['ok'] ? 0 : 1);
+})($_SERVER['argv'] ?? []);
