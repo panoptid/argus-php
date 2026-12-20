@@ -9,6 +9,10 @@ use Psr\Container\ContainerInterface;
 /**
  * DI definitions of panoptid/argus-php for yiisoft/config and yiisoft/di.
  *
+ * The client is built on first use. Unless the param "strictConfig" is true, an invalid
+ * configuration is logged at error level and gives a disabled client that fails open,
+ * so it never turns the first OTP request into an HTTP 500.
+ *
  * @var array<string, mixed> $params
  */
 

@@ -12,12 +12,32 @@ namespace Panoptid\Argus\Phone;
  *  - digits typed with a Persian, Arabic, Devanagari, Bengali, Thai, Lao, Myanmar,
  *    Khmer or full-width keyboard are transliterated to ASCII;
  *  - "+", the "00" international prefix and the "(0)" trunk marker are understood;
- *  - a number in national format is completed with the country code of
- *    $defaultCountryIso when that country has a simple trunk prefix.
+ *  - digits without "+" or "00" are read in the country $defaultCountryIso, and only
+ *    ever get the calling code of that country (see below).
  *
- * A number without "+" that matches no national rule is assumed to be written in
- * international format already. For full numbering-plan accuracy, implement
- * PhoneNormalizerInterface on top of a phone library.
+ * Digits without "+" or "00", when the country is known (it has a calling code in
+ * DialCodeMap):
+ *
+ *  1. the national trunk rule of the country, when it has one: "0812..." with "ID"
+ *     becomes "+62812...", "8 900 ..." with "RU" becomes "+7900...";
+ *  2. otherwise digits that already start with the calling code of the country, and
+ *     have a plausible length after it, are that number with "+" in front:
+ *     "6281200000123" with "ID", "12025550123" with "US";
+ *  3. otherwise the calling code of the country is put in front, when the result has
+ *     a plausible length: "2025550123" with "US" becomes "+12025550123".
+ *
+ * A different country's calling code is never guessed: "2025550123" with "US" never
+ * becomes "+20..." (Egypt), and "8123456789" with "ID" never becomes "+81..." (Japan).
+ * Digits that fit none of the three readings give null. "Plausible length" is the
+ * national number length of the numbering plan where it is known and fixed (ten
+ * digits after +1, +7, +90, +91 and +98, nine after +375, nine or ten after +84,
+ * eight or nine after +66) and the E.164 limits elsewhere. The known lengths matter
+ * when a national number itself starts with the calling code: "0842345678" typed
+ * without its trunk zero in Vietnam is "+84842345678", not "+842345678".
+ *
+ * Without a known country, digits without "+" are taken to be an international number
+ * already. For full numbering-plan accuracy, implement PhoneNormalizerInterface on top
+ * of a phone library, or pass the exact E.164 number your SMS gateway sends to.
  */
 final class DefaultPhoneNormalizer implements PhoneNormalizerInterface
 {
@@ -66,6 +86,25 @@ final class DefaultPhoneNormalizer implements PhoneNormalizerInterface
     ];
 
     /**
+     * National number lengths, [shortest, longest], of numbering plans where every
+     * number has one of a few known lengths.
+     */
+    private const NATIONAL_LENGTHS = [
+        '1' => [10, 10],
+        '7' => [10, 10],
+        '66' => [8, 9],
+        '84' => [9, 10],
+        '90' => [10, 10],
+        '91' => [10, 10],
+        '98' => [10, 10],
+        '375' => [9, 9],
+    ];
+
+    private const MAX_E164_DIGITS = 15;
+
+    private const MIN_E164_DIGITS = 7;
+
+    /**
      * First code point of each supported block of ten decimal digits.
      */
     private const DIGIT_BLOCKS = [
@@ -111,10 +150,10 @@ final class DefaultPhoneNormalizer implements PhoneNormalizerInterface
         } elseif (strncmp($cleaned, '00', 2) === 0) {
             $candidate = '+' . substr($cleaned, 2);
         } else {
-            $candidate = $this->applyTrunkRule($cleaned, $defaultCountryIso) ?? '+' . $cleaned;
+            $candidate = $this->readInCountry($cleaned, $defaultCountryIso);
         }
 
-        return self::isE164($candidate) ? $candidate : null;
+        return $candidate !== null && self::isE164($candidate) ? $candidate : null;
     }
 
     /**
@@ -143,12 +182,68 @@ final class DefaultPhoneNormalizer implements PhoneNormalizerInterface
         return isset(self::TRUNK_RULES[self::upper($countryIso)]);
     }
 
-    private function applyTrunkRule(string $digits, ?string $defaultCountryIso): ?string
+    /**
+     * Reads digits written without "+" or "00" (see the class description).
+     */
+    private function readInCountry(string $digits, ?string $countryIso): ?string
     {
-        if ($defaultCountryIso === null) {
-            return null;
+        $iso = $countryIso !== null ? self::upper($countryIso) : '';
+        $codes = $iso !== '' ? self::callingCodesOf($iso) : [];
+        if ($codes === []) {
+            // No usable country: the digits are taken to be an international number.
+            return '+' . $digits;
         }
-        $rule = self::TRUNK_RULES[self::upper($defaultCountryIso)] ?? null;
+
+        $national = $this->applyTrunkRule($digits, $iso);
+        if ($national !== null) {
+            return $national;
+        }
+
+        foreach ($codes as $code) {
+            if (strncmp($digits, $code, strlen($code)) === 0
+                && self::isPlausible($code, substr($digits, strlen($code)))
+            ) {
+                return '+' . $digits;
+            }
+        }
+
+        return self::isPlausible($codes[0], $digits) ? '+' . $codes[0] . $digits : null;
+    }
+
+    /**
+     * @return list<string> Calling codes of the country, the one of its trunk rule first.
+     */
+    private static function callingCodesOf(string $iso): array
+    {
+        $codes = DialCodeMap::callingCodes($iso);
+        $rule = self::TRUNK_RULES[$iso] ?? null;
+        if ($rule !== null) {
+            $codes = array_values(array_unique(array_merge([$rule[1]], $codes)));
+        }
+
+        return $codes;
+    }
+
+    /**
+     * Whether a national number can follow the calling code.
+     */
+    private static function isPlausible(string $code, string $national): bool
+    {
+        if ($national === '') {
+            return false;
+        }
+        $lengths = self::NATIONAL_LENGTHS[$code] ?? null;
+        if ($lengths !== null) {
+            return strlen($national) >= $lengths[0] && strlen($national) <= $lengths[1];
+        }
+        $total = strlen($code) + strlen($national);
+
+        return $total >= self::MIN_E164_DIGITS && $total <= self::MAX_E164_DIGITS;
+    }
+
+    private function applyTrunkRule(string $digits, string $iso): ?string
+    {
+        $rule = self::TRUNK_RULES[$iso] ?? null;
         if ($rule === null) {
             return null;
         }

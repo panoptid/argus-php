@@ -134,6 +134,7 @@ final class Doctor
             $normalizedBaseUrl = $config->getBaseUrl();
             $checks[] = self::check('config', self::OK, 'Endpoint ' . $normalizedBaseUrl . ' is acceptable.');
         } catch (\Throwable $e) {
+            // Configuration messages never quote the URL; the report shows it redacted.
             $checks[] = self::check('config', self::FAIL, $e->getMessage());
         }
 
@@ -156,7 +157,7 @@ final class Doctor
 
         return [
             'version' => Client::VERSION,
-            'baseUrl' => $normalizedBaseUrl ?? $baseUrl,
+            'baseUrl' => $normalizedBaseUrl ?? self::redactUrl($baseUrl),
             'checks' => $checks,
             'recommendation' => $recommendation,
             'ok' => $ok,
@@ -241,6 +242,41 @@ final class Doctor
         }
 
         return [self::OK, $text . ' The limit is 5 minutes.'];
+    }
+
+    /**
+     * Makes a URL that was refused safe to print: credentials ("user:password@"), the
+     * query string and the fragment are replaced by [REDACTED], control characters are
+     * percent-encoded, and the result is cut to 200 bytes.
+     */
+    public static function redactUrl(string $url): string
+    {
+        $url = (string) preg_replace_callback(
+            '/[\x00-\x1F\x7F]/',
+            static function (array $match): string {
+                return sprintf('%%%02X', ord($match[0]));
+            },
+            $url
+        );
+        $url = (string) preg_replace('#\A((?:[A-Za-z][A-Za-z0-9+.\-]*:)?//)?[^/?\#]*@#', '$1[REDACTED]@', $url);
+        $url = (string) preg_replace('/[?#].*\z/s', '?[REDACTED]', $url);
+
+        return strlen($url) > 200 ? substr($url, 0, 200) . '...' : $url;
+    }
+
+    /**
+     * Encodes a report for --json. Invalid UTF-8 (in an endpoint given on the command
+     * line) is replaced by U+FFFD instead of making the whole report unencodable.
+     *
+     * @param array<string, mixed> $report
+     *
+     * @return string|null Null when the report cannot be encoded.
+     */
+    public static function toJson(array $report): ?string
+    {
+        $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+
+        return is_string($json) ? $json : null;
     }
 
     /**
@@ -339,6 +375,10 @@ final class Doctor
             return $checks;
         }
         $checks[] = self::check('extensions', self::OK, sprintf('ext-curl (libcurl %s, %s), ext-json', $curlVersion, $sslVersion));
+        $checks[] = self::assessResolver(
+            $features,
+            is_array($version) && is_string($version['ares'] ?? null) ? $version['ares'] : ''
+        );
 
         $tls13 = defined('CURL_SSLVERSION_TLSv1_3') && version_compare($curlVersion, '7.52.0', '>=');
         $http2 = defined('CURL_VERSION_HTTP2') && ($features & CURL_VERSION_HTTP2) !== 0;
@@ -372,6 +412,46 @@ final class Doctor
         }
 
         return $checks;
+    }
+
+    /**
+     * Reports how libcurl resolves host names, which decides whether DNS is bounded by
+     * connectTimeoutMs.
+     *
+     * The SDK sets CURLOPT_NOSIGNAL, as any multi-threaded or PHP-FPM program must. With
+     * the asynchronous resolvers (threaded or c-ares) the connect timeout then still
+     * covers name resolution; with the synchronous one it does not, and a resolver that
+     * does not answer blocks the call for as long as /etc/resolv.conf allows.
+     *
+     * @param int $features The "features" bit mask of curl_version().
+     * @param string $aresVersion The "ares" entry of curl_version(), empty without c-ares.
+     *
+     * @return array{id: string, status: string, message: string}
+     */
+    public static function assessResolver(int $features, string $aresVersion): array
+    {
+        $async = defined('CURL_VERSION_ASYNCHDNS') && ($features & CURL_VERSION_ASYNCHDNS) !== 0;
+        if (!$async) {
+            return self::check(
+                'dns',
+                self::WARN,
+                'libcurl resolves host names synchronously: connectTimeoutMs does not bound DNS, so an'
+                . ' unresponsive resolver blocks the call. Use a libcurl built with the threaded resolver'
+                . ' or c-ares, and keep "options timeout:1 attempts:2" in /etc/resolv.conf.'
+            );
+        }
+        $flavor = $aresVersion !== '' ? 'c-ares ' . $aresVersion : 'threaded resolver';
+
+        return self::check(
+            'dns',
+            self::OK,
+            sprintf(
+                'Asynchronous DNS (%s): connectTimeoutMs bounds name resolution. A lost DNS packet still'
+                . ' fails that call open, because the resolver waits for the timeout of /etc/resolv.conf'
+                . ' (5 s by default) before it retries: keep "options timeout:1 attempts:2" there.',
+                $flavor
+            )
+        );
     }
 
     /**

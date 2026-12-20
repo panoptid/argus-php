@@ -125,7 +125,9 @@ class Client
             $config->getBaseUrl(),
             $config->getBreakerFailureThreshold(),
             $config->getBreakerOpenSeconds(),
-            $this->logger
+            $this->logger,
+            null,
+            $config->getApiKey()
         );
 
         $this->phoneNormalizer = $phoneNormalizer ?? new DefaultPhoneNormalizer();
@@ -299,7 +301,7 @@ class Client
                 return NetIntel::fromResponse($body);
             }
 
-            $this->handleFailure('netintel', 'Argus /v1/netintel failed:', $response, true);
+            $this->handleFailure('netintel', 'Argus /v1/netintel failed:', $response);
 
             return null;
         } catch (\Throwable $e) {
@@ -311,6 +313,10 @@ class Client
 
     /**
      * GET /lookup/{ip}: public geolocation of an address. No API key is sent.
+     *
+     * The public route is independent of the circuit breaker in both directions, as in
+     * the other PanoptID SDKs: an open breaker does not skip it, and its failures (it has
+     * its own per-address rate limit) never open the breaker of the antifraud calls.
      *
      * @return array<mixed>|null The decoded response ("ip", "country", "city", "location",
      *                           "network", ...), or null when the address is invalid,
@@ -326,9 +332,6 @@ class Client
             if (filter_var($ip, FILTER_VALIDATE_IP) === false) {
                 $this->logger->debug('Argus /lookup skipped: invalid IP address', ['operation' => 'lookup']);
 
-                return null;
-            }
-            if ($this->breaker->isOpen()) {
                 return null;
             }
 
@@ -350,7 +353,10 @@ class Client
                 return null;
             }
 
-            $this->handleFailure('lookup', 'Argus /lookup failed:', $response, false);
+            $this->logger->warning(
+                sprintf('Argus /lookup failed: http=%d err=%s', $status, self::describe($response)),
+                ['operation' => 'lookup', 'http_status' => $status]
+            );
 
             return null;
         } catch (\Throwable $e) {
@@ -366,21 +372,38 @@ class Client
      * The SDK calls this by itself at the end of the PHP request. Call it yourself at
      * the end of each job in a long-running worker, where "end of request" never comes.
      *
+     * An outcome that meets a transport error is sent once more: Argus deduplicates
+     * outcomes, so the second attempt can never count one twice. Outcomes that are
+     * still not accepted are dropped, with one warning that gives their number.
+     *
      * @return int Number of outcomes Argus accepted.
      */
     public function flushDeferredEvents(): int
     {
+        $pending = count($this->deferred);
         $accepted = 0;
         try {
             while ($this->deferred !== []) {
                 $item = array_shift($this->deferred);
-                if ($this->sendOutcome($item['eventType'], $item['payload'])->isAccepted()) {
+                $result = $this->sendOutcome($item['eventType'], $item['payload']);
+                if ($result->getReason() === EventOutcomeResult::REASON_TRANSPORT_ERROR) {
+                    $result = $this->sendOutcome($item['eventType'], $item['payload']);
+                }
+                if ($result->isAccepted()) {
                     $accepted++;
                 }
             }
         } catch (\Throwable $e) {
             $this->deferred = [];
             $this->logThrowable('events', 'Argus /v1/events failed', $e);
+        }
+
+        $dropped = $pending - $accepted;
+        if ($dropped > 0) {
+            $this->logger->warning(
+                sprintf('Argus /v1/events: %d of %d deferred outcome(s) dropped', $dropped, $pending),
+                ['operation' => 'events', 'dropped' => $dropped]
+            );
         }
 
         return $accepted;
@@ -548,8 +571,7 @@ class Client
         $reason = $this->handleFailure(
             'evaluate',
             sprintf('Argus /v1/evaluate fail-open: type=%s', $eventType),
-            $response,
-            true
+            $response
         );
 
         return Decision::failOpen($reason);
@@ -588,12 +610,15 @@ class Client
                     $entities['phone_hash'] = $this->hasher->hashPhone($e164);
                 }
                 // The prefix is sent whenever the number is valid, with or without a known
-                // country: the server derives the country from the prefix itself.
+                // country: the server derives the country from the prefix itself. It never
+                // reveals the last four digits, so a short number is cut further, or left out.
                 $prefix = DialCodeMap::safePrefix($e164, $this->config->getPhonePrefixDigits());
                 if ($prefix !== null) {
                     $attributes['phone_prefix'] = $prefix;
                 }
-                $derivedIso = $explicitIso ?? DialCodeMap::countryIsoFromPrefix($e164);
+                // As on the server and in the other SDKs, the country of the number itself
+                // wins; the caller's country only fills in when the number resolves to none.
+                $derivedIso = DialCodeMap::countryIsoFromPrefix($e164) ?? $explicitIso;
                 if ($derivedIso !== null) {
                     $attributes['phone_country_iso'] = $derivedIso;
                 }
@@ -740,8 +765,7 @@ class Client
         $reason = $this->handleFailure(
             'events',
             sprintf('Argus /v1/events failed: type=%s', $eventType),
-            $response,
-            true
+            $response
         );
 
         return EventOutcomeResult::failed($response->getStatusCode(), $reason);
@@ -776,21 +800,19 @@ class Client
     }
 
     /**
-     * Logs a non-success response, updates the circuit breaker and names the failure.
-     *
-     * @param bool $authenticated False for the public /lookup route, whose 429 is a
-     *                            per-address limit that says nothing about the API key.
+     * Logs a non-success response of an authenticated call, updates the circuit breaker
+     * and names the failure.
      *
      * @return string "transport_error", "rate_limited" or "http_<status>".
      */
-    private function handleFailure(string $operation, string $summary, Response $response, bool $authenticated): string
+    private function handleFailure(string $operation, string $summary, Response $response): string
     {
         $status = $response->getStatusCode();
         $detail = self::describe($response);
         $message = sprintf('%s http=%d err=%s', $summary, $status, $detail);
         $context = ['operation' => $operation, 'http_status' => $status];
 
-        if ($authenticated && in_array($status, [401, 403, 404], true)) {
+        if (in_array($status, [401, 403, 404], true)) {
             $seconds = $this->config->getBreakerMisconfigOpenSeconds();
             $this->breaker->open($seconds);
             $this->logger->error(
@@ -808,9 +830,7 @@ class Client
         }
 
         if ($status === 429) {
-            if ($authenticated) {
-                $this->breaker->open(self::retryAfterSeconds($response));
-            }
+            $this->breaker->open(self::retryAfterSeconds($response));
             $this->logger->warning($message, $context);
 
             return Decision::REASON_RATE_LIMITED;

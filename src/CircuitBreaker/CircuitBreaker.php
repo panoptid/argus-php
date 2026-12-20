@@ -18,9 +18,14 @@ use Panoptid\Argus\Log\LoggerAdapter;
  *  - When the open period ends, the first failure opens it again immediately; a
  *    success closes it for good.
  *
- * State is namespaced by sha1(baseUrl), so two Argus endpoints sharing one cache
- * (staging and production, or two hosts during a migration) never influence each
+ * State is namespaced by the SHA-256 of the base URL and the API key, the same digest
+ * as the Go and .NET SDKs use, so two endpoints or two API keys sharing one cache
+ * (staging and production, two applications, a key rotation) never influence each
  * other. A failing store is treated as "closed" and never propagates an exception.
+ *
+ * The store is trusted no further than MAX_OPEN_SECONDS: an "open until" value further
+ * in the future (a clock that jumped back, a corrupt or foreign cache entry) is cut
+ * down to that, so protection can never be switched off for good.
  */
 final class CircuitBreaker
 {
@@ -29,7 +34,17 @@ final class CircuitBreaker
      */
     public const FAILURE_WINDOW_SECONDS = 60;
 
+    /**
+     * Longest period the breaker ever stays open, whatever the caller or the store says.
+     */
+    public const MAX_OPEN_SECONDS = 3600;
+
     private const KEY_PREFIX = 'argus.cb.';
+
+    /**
+     * Hexadecimal characters of the namespace digest: 12 bytes, as in the other SDKs.
+     */
+    private const NAMESPACE_LENGTH = 24;
 
     private StateStoreInterface $store;
 
@@ -49,6 +64,8 @@ final class CircuitBreaker
     /**
      * @param string $baseUrl Normalized base URL of the Argus endpoint.
      * @param callable|null $clock Returns the current Unix time; for tests.
+     * @param string $apiKey API key of the client. Only its digest, mixed with the base URL,
+     *                       is kept, as the namespace of the cache keys.
      */
     public function __construct(
         StateStoreInterface $store,
@@ -56,18 +73,32 @@ final class CircuitBreaker
         int $failureThreshold = 5,
         int $openSeconds = 15,
         ?LoggerAdapter $logger = null,
-        ?callable $clock = null
+        ?callable $clock = null,
+        #[\SensitiveParameter]
+        string $apiKey = ''
     ) {
         $this->store = $store;
-        $this->namespace = hash('sha1', $baseUrl);
+        $this->namespace = self::namespaceFor($baseUrl, $apiKey);
         $this->failureThreshold = max(1, $failureThreshold);
-        $this->openSeconds = max(1, $openSeconds);
+        $this->openSeconds = self::clampSeconds($openSeconds);
         $this->logger = $logger ?? new LoggerAdapter();
         $this->clock = $clock;
     }
 
     /**
-     * sha1 of the base URL this breaker protects.
+     * Namespace of the cache keys: the first 24 hexadecimal characters of
+     * SHA-256(baseUrl . "\n" . apiKey), the digest the Go and .NET SDKs use too.
+     */
+    public static function namespaceFor(
+        string $baseUrl,
+        #[\SensitiveParameter]
+        string $apiKey = ''
+    ): string {
+        return substr(hash('sha256', $baseUrl . "\n" . $apiKey), 0, self::NAMESPACE_LENGTH);
+    }
+
+    /**
+     * Namespace of the endpoint and API key this breaker protects (see namespaceFor()).
      */
     public function getNamespace(): string
     {
@@ -87,9 +118,10 @@ final class CircuitBreaker
     public function isOpen(): bool
     {
         try {
-            $openUntil = $this->store->get($this->getOpenUntilKey());
+            $now = $this->now();
+            $openUntil = $this->readOpenUntil($now);
 
-            return $openUntil !== null && $openUntil > $this->now();
+            return $openUntil !== null && $openUntil > $now;
         } catch (\Throwable $e) {
             return false;
         }
@@ -101,9 +133,10 @@ final class CircuitBreaker
     public function getRemainingOpenSeconds(): int
     {
         try {
-            $openUntil = $this->store->get($this->getOpenUntilKey());
+            $now = $this->now();
+            $openUntil = $this->readOpenUntil($now);
 
-            return $openUntil === null ? 0 : max(0, $openUntil - $this->now());
+            return $openUntil === null ? 0 : max(0, $openUntil - $now);
         } catch (\Throwable $e) {
             return 0;
         }
@@ -158,14 +191,15 @@ final class CircuitBreaker
     /**
      * Opens the breaker immediately for the given number of seconds.
      *
-     * An open period already running is never shortened.
+     * An open period already running is never shortened. The period is clamped to
+     * 1..MAX_OPEN_SECONDS.
      */
     public function open(int $seconds): void
     {
         try {
-            $seconds = max(1, $seconds);
+            $seconds = self::clampSeconds($seconds);
             $now = $this->now();
-            $current = $this->store->get($this->getOpenUntilKey());
+            $current = $this->readOpenUntil($now);
             if ($current === null || $current < $now + $seconds) {
                 $this->store->set($this->getOpenUntilKey(), $now + $seconds, $seconds);
             }
@@ -191,6 +225,27 @@ final class CircuitBreaker
         } catch (\Throwable $e) {
             // A failing store must not affect the caller.
         }
+    }
+
+    /**
+     * Reads the end of the open period, never further away than MAX_OPEN_SECONDS.
+     */
+    private function readOpenUntil(int $now): ?int
+    {
+        $openUntil = $this->store->get($this->getOpenUntilKey());
+        if ($openUntil !== null && $openUntil > $now + self::MAX_OPEN_SECONDS) {
+            // No period this SDK opens is that long: the clock jumped back or the entry is
+            // corrupt. Rewrite it, so that the breaker closes at the latest in an hour.
+            $openUntil = $now + self::MAX_OPEN_SECONDS;
+            $this->store->set($this->getOpenUntilKey(), $openUntil, self::MAX_OPEN_SECONDS);
+        }
+
+        return $openUntil;
+    }
+
+    private static function clampSeconds(int $seconds): int
+    {
+        return max(1, min($seconds, self::MAX_OPEN_SECONDS));
     }
 
     private function now(): int

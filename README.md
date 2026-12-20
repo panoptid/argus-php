@@ -179,8 +179,14 @@ What the component does for you:
 - Nothing can escape as an exception, including the warnings and deprecations that
   Yii's error handler converts into exceptions.
 - It logs through `Yii::warning()` and `Yii::error()` with the categories
-  `<component class>::evaluate`, `::recordOutcome`, `::netIntel`, `::lookup` and
-  `::circuitBreaker`.
+  `<component class>::evaluate`, `::recordOutcome`, `::netIntel`, `::lookup`,
+  `::circuitBreaker` and `::config`.
+- An invalid configuration of an enabled component (an empty `apiKey` because the
+  environment variable is missing, a plain `http://` endpoint) never turns the first
+  OTP request into an HTTP 500. It is logged once, at `error` level with the category
+  `<component class>::config`, and the component fails open until the configuration
+  is fixed. Set `'strictConfig' => true` to have `init()` throw
+  `yii\base\InvalidConfigException` instead, for example in CI or in a deploy check.
 
 It also exposes `netIntel(string $ip): ?array`, `lookup(string $ip): ?array`,
 `normalizeE164()`, `safePhonePrefix()`, `resolveCountryIso()`, `hmacEntity()` and
@@ -206,13 +212,15 @@ array results. To migrate without touching configuration or call sites:
    `common\components\ArgusClient::recordOutcome`, so existing log target filters
    keep matching.
 
-3. Review these four differences:
+3. Review these six differences:
 
    | Topic | Single-file component | This package |
    |---|---|---|
    | Default timeouts | 50 / 80 / 150 ms | 300 / 500 / 1000 ms (see [Timeouts](#timeouts)) |
    | `baseUrl` default | the endpoint you were given | `https://api.panoptid.online`; set `baseUrl` explicitly if yours differs |
-   | `phone_prefix` | omitted when the country was unknown | sent whenever the number is valid |
+   | `phone_prefix` | omitted when the country was unknown | sent whenever the number is valid, never with fewer than four digits hidden |
+   | Digits without `+` | taken as an international number when no trunk rule matched | read in `defaultCountryIso` (`RU` by default): `9001234567` becomes `+79001234567`, and a foreign number typed without `+` (`6281200000123`) gives no phone signals. Set `defaultCountryIso` to `null` if your users type foreign numbers without `+`. |
+   | `phone_country_iso` | the explicit value won | derived from the number first; the explicit value is the fallback |
    | Result array | seven keys | the same seven plus `ruleset_version` |
 
 > **Remove hard-coded 50 / 80 / 150 ms timeouts from your configuration.** A cold
@@ -309,6 +317,13 @@ required by the SDK; in any other PSR-11 container call the factory yourself:
 $client = \Panoptid\Argus\Yii3\ArgusFactory::fromContainer($container, $params['panoptid/argus-php']);
 ```
 
+The client is built on first use, typically during the first request that needs it.
+An invalid configuration (a missing `ARGUS_API_KEY`, an unknown option) is therefore
+logged at `error` level through the container logger, or `error_log()` without one,
+and the client is built disabled: every call fails open until the configuration is
+fixed. Set the param `'strictConfig' => true` to have `InvalidConfigException` thrown
+instead.
+
 ## Configuration
 
 Options are passed as the third argument of `Config`, as properties of the Yii2
@@ -338,10 +353,13 @@ Yii3 definition also read the environment variables.
 Timeouts are clamped to 20..10000 ms and `connectTimeoutMs` never exceeds the total
 timeout of the call. Zero is never passed to cURL, where it would mean "wait for ever".
 
-An invalid configuration throws `Panoptid\Argus\Exception\InvalidConfigException`
-(`yii\base\InvalidConfigException` in the Yii2 component) when the client is built,
-at boot, not in the middle of a login. A disabled client accepts anything, so one
-configuration file works in environments that have no credentials.
+`new Config()`, `Config::fromArray()` and `Config::fromEnv()` throw
+`Panoptid\Argus\Exception\InvalidConfigException` for an invalid configuration, so
+plain PHP code finds out where it builds the client. The framework integrations build
+the client lazily, inside the first request that needs it; there an invalid
+configuration is logged at `error` level and the client fails open, unless you set
+`strictConfig` (see [Yii2](#yii2) and [Yii3](#yii3)). A disabled client accepts
+anything, so one configuration file works in environments that have no credentials.
 
 ## Timeouts
 
@@ -377,7 +395,23 @@ Three ways to spend less time on the network:
 
 Keep `eventsTimeoutMs` at least twice `timeoutMs`. An outcome that times out after
 its evaluation succeeded looks to Argus like an OTP that was never verified, and
-conversion-based rules start to distrust legitimate traffic.
+conversion-based rules start to distrust legitimate traffic. Deferred outcomes that
+fail with a transport error are retried once; what is still lost is counted in one
+`warning` record per flush.
+
+**DNS.** `connectTimeoutMs` bounds name resolution only when libcurl resolves
+asynchronously (the threaded resolver or c-ares; `argus-doctor` shows which one you
+have). Either way, a lost DNS packet costs the resolver timeout of
+`/etc/resolv.conf` (5 seconds by default) before the next attempt, so a single lost
+packet fails the call open. On hosts that call Argus, keep the resolver fast:
+
+```text
+# /etc/resolv.conf
+options timeout:1 attempts:2
+```
+
+Better still, run a caching resolver on the host (systemd-resolved, dnsmasq,
+unbound) or use a local keep-alive proxy, which resolves once.
 
 ## Fail-open behaviour and the circuit breaker
 
@@ -395,7 +429,7 @@ with `isFailOpen() === true`, a `null` decision id, and a reason:
 | HTTP 401, 403 or 404 | `http_401`, ... | **error** | opens at once for `breakerMisconfigOpenSeconds` |
 | HTTP 429 | `rate_limited` | warning | opens for the `Retry-After` time |
 | Other 4xx (422 validation, 409 conflict) | `http_422`, ... | **error** | untouched (Argus is healthy; the request is wrong) |
-| Breaker is open | `breaker_open` | none | no network call is made |
+| Breaker is open | `breaker_open` | none | no network call is made (`lookup()` excepted, see below) |
 | Anything unexpected inside the SDK | `exception` | error | untouched |
 
 A rejected API key or a wrong `baseUrl` is the dangerous case: everything keeps
@@ -415,9 +449,17 @@ whether it can protect the *next* request:
 
 Pass any `Panoptid\Argus\CircuitBreaker\StateStoreInterface` as the third constructor
 argument of `Client` to choose, for example `new Psr16StateStore($yourPsr16Cache)`.
-Cache keys are `argus.cb.<sha1 of baseUrl>.fails` and `.open`, so staging and
-production never trip each other's breaker. A store that fails is treated as
-"breaker closed".
+Cache keys are `argus.cb.<namespace>.fails` and `.open`, where the namespace is the
+first 24 hexadecimal characters of SHA-256 of the base URL, a line feed and the API
+key (the digest the Go and .NET SDKs use). Staging and production, or two
+applications with different keys on one shared cache, never trip each other's
+breaker, and the key itself never appears in the cache. A store that fails is treated
+as "breaker closed", and an open period read from a shared cache is trusted for one
+hour at most.
+
+`lookup()` uses the public route, which needs no API key: it never consults or opens
+the breaker, so a rejected key does not hide it, and a failing lookup does not stop
+evaluations.
 
 ## API reference
 
@@ -505,8 +547,8 @@ What leaves your server in an evaluation:
 | `entities.phone_hash` | HMAC-SHA256 of the E.164 number |
 | `entities.account_hash` | HMAC-SHA256 of the account id |
 | `entities.device_hash` | HMAC-SHA256 of the device id |
-| `attributes.phone_prefix` | `+` and the first 5 digits (configurable, 2 to 7). Argus rejects 8 or more as personal data. |
-| `attributes.phone_country_iso` | two-letter country |
+| `attributes.phone_prefix` | `+` and the first 5 digits (configurable, 2 to 7), and never more than all but the last four digits of the number: `+6831234` sends `+683`. Omitted when fewer than two digits would remain. Argus rejects 8 or more as personal data. |
+| `attributes.phone_country_iso` | two-letter country, derived from the number; the `phone_country_iso` you pass is used only when the number does not resolve to a country |
 | `attributes.channel`, `ip`, `signals.*` | as passed |
 
 The phone number, the account id and the device id themselves are never sent and
@@ -529,7 +571,18 @@ Lower-casing is ASCII-only on purpose: it gives the same result under every loca
 and on every PHP version. The `kind` prefix keeps a phone hash from ever colliding
 with an account hash of the same digits.
 
-Golden vectors for the secret `argus-php-golden-test-secret`. Any other
+Trimming removes space, tab, line feed, carriage return, NUL and vertical tab.
+
+The vectors shared by the PHP, Go and .NET SDKs, for the secret
+`argus-example-hmac-secret-change-me` and the key version `v1`:
+
+| `kind` | Input | Hash |
+|---|---|---|
+| `phone` | `+12025550100` | `v1:06bf8ce17689765d9dde5877a7900c0b3206b4eec711bcad1ed93447e68e0ac5` |
+| `account` | `user_42@example.com` | `v1:cd271772dee1fafb508a3abb967eae72dd6d4171d15cb573327a8a9849e5280a` |
+| `device` | `dev-9f8e7d6c` | `v1:7dec0f52d9b95fb4ad69a735d617dea3776e6d5cb8b82d688014668d2cc80649` |
+
+More golden vectors, for the secret `argus-php-golden-test-secret`. Any other
 implementation (a mobile backend, a data pipeline) must reproduce them exactly:
 
 | `kind` | Input | Canonical | Hash |
@@ -562,21 +615,36 @@ strict E.164:
   as international numbers, with or without a configured country.
 - Digits typed on a Persian, Arabic, Devanagari, Bengali, Thai, Lao, Myanmar, Khmer
   or full-width keyboard are transliterated first.
-- A national number is completed with the country code of `phone_country_iso` (or,
-  when that is absent, `defaultCountryIso`) for the countries with a simple trunk
-  prefix: `0812...` with `ID` becomes `+62812...`, `0912...` with `VN` becomes
-  `+84912...`.
+- Digits without `+` or `00` are read in the country of `phone_country_iso` (or,
+  when that is absent, `defaultCountryIso`), in this order:
+  1. the national trunk rule of the country: `0812...` with `ID` becomes `+62812...`,
+     `0912...` with `VN` becomes `+84912...`;
+  2. digits that already start with the calling code of that country, with a plausible
+     length after it, get a `+`: `6281200000123` with `ID`, `12025550123` with `US`;
+  3. otherwise the calling code of that country is put in front, when the length is
+     plausible: `2025550123` with `US` becomes `+12025550123`.
+
+  Another country's calling code is **never** guessed: `2025550123` with `US` is not
+  read as Egypt (`+20`), `8123456789` with `ID` is not read as Japan (`+81`), and
+  digits that fit none of the three readings give no phone signals. Lengths are
+  checked exactly where the numbering plan fixes them (`+1`, `+7`, `+66`, `+84`,
+  `+90`, `+91`, `+98`, `+375`), so `842345678` with `VN` (a mobile number starting
+  with `084`) becomes `+84842345678`.
 - "8 followed by ten digits means +7" applies **only** when the country is `RU` or
   `KZ`. Without that restriction Vietnamese (`84...`), Cambodian (`855...`) and
   Chinese (`86...`) numbers written without `+` would be rewritten into Russian ones.
-- Digits without `+` that match no national rule are taken to be international
-  already.
+- Without a country, digits without `+` are taken to be international already.
+
+**Pass the exact E.164 number your SMS gateway sends to** whenever you have it. Argus
+recognises a phone by the hash of its E.164 form, so the number that receives the OTP
+and the number that is evaluated must be the same string.
 
 When the number is valid, the prefix is always sent, and the country is derived from
 it with the same table the Argus server uses (including the split of `+1` between the
 United States, Canada and the Caribbean, and of `+44` between the United Kingdom and
-the Crown Dependencies). When it is not valid, the phone signals are omitted and the
-evaluation still happens.
+the Crown Dependencies). The derived country wins over the `phone_country_iso` you
+pass, which is sent only when the number resolves to no country. When the number is
+not valid, the phone signals are omitted and the evaluation still happens.
 
 For full numbering-plan validation plug in a phone library:
 
@@ -639,6 +707,7 @@ Endpoint: https://api.panoptid.online
 
 [ OK ] php         PHP 8.3.14 (cli)
 [ OK ] extensions  ext-curl (libcurl 8.5.0, OpenSSL/3.0.13), ext-json
+[ OK ] dns         Asynchronous DNS (threaded resolver): connectTimeoutMs bounds name resolution. A lost DNS packet still fails that call open, because the resolver waits for the timeout of /etc/resolv.conf (5 s by default) before it retries: keep "options timeout:1 attempts:2" there.
 [ OK ] tls         TLS 1.2 minimum enforced; TLS 1.3 supported; HTTP/2 supported.
 [INFO] keep-alive  PHP older than 8.5: every PHP-FPM request opens a new TCP and TLS connection. The timeouts below account for that.
 [ OK ] breaker     APCu is enabled: circuit breaker state is shared between requests.
@@ -662,6 +731,8 @@ What it checks:
 
 - PHP version, `ext-curl` with TLS, TLS 1.3 and HTTP/2 support, persistent share
   handles (PHP 8.5), APCu.
+- How libcurl resolves host names (threaded, c-ares or synchronous), with the
+  `/etc/resolv.conf` advice of [Timeouts](#timeouts).
 - The HMAC-SHA256 golden vector, and that your secret is long enough.
 - That the endpoint is acceptable (HTTPS) and reachable.
 - **Cold request latency**: 20 requests, each on a fresh connection, the way PHP-FPM
@@ -676,8 +747,9 @@ What it checks:
 Options: `--base-url=URL`, `--samples=N` (3 to 100), `--no-network`, `--json`,
 `--help`. Secrets are read from the environment only (`ARGUS_API_KEY`,
 `ARGUS_HMAC_SECRET`, `ARGUS_HMAC_KEY_VERSION`, `ARGUS_BASE_URL`) and are never printed.
-Exit status: 0 when no check failed, 1 otherwise, 2 on a usage error. Run it on the
-production host, as the user PHP runs as.
+A refused `--base-url` is printed with its credentials, query and fragment redacted.
+Exit status: 0 when no check failed, 1 otherwise, 2 on a usage error or when the
+report cannot be printed. Run it on the production host, as the user PHP runs as.
 
 ## Long-running workers
 
@@ -688,6 +760,12 @@ In queue consumers, RoadRunner, Swoole or FrankenPHP worker mode:
 - With `deferEvents`, call `$argus->flushDeferredEvents()` at the end of each job;
   "end of the PHP request" never comes in a worker. The queue also flushes itself at
   100 entries.
+- A process created with `pcntl_fork()` never reuses the connection, the cURL handle
+  or the PHP 8.5 persistent share handle of its parent: it notices the new process id
+  and opens its own. Creating the `Client` after the fork still costs less.
+- A loopback `baseUrl` (`localhost`, `127.0.0.0/8`, `[::1]`) is never sent through a
+  proxy from `http_proxy` or `all_proxy`, which would otherwise see the API key over
+  plain HTTP.
 
 ## Testing your integration
 

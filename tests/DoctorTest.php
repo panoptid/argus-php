@@ -307,6 +307,100 @@ final class DoctorTest extends TestCase
         self::assertSame('https://api.panoptid.online', $report['baseUrl']);
     }
 
+    public function testARejectedEndpointIsShownWithoutItsCredentials(): void
+    {
+        $report = $this->doctor([self::response(200)])->run([
+            'network' => false,
+            'baseUrl' => 'https://ops:hunter2-password@argus.example.com/path?token=leaked-token#frag',
+        ]);
+
+        self::assertFalse($report['ok']);
+        self::assertSame(Doctor::FAIL, self::check($report, 'config')['status']);
+        self::assertSame('https://[REDACTED]@argus.example.com/path?[REDACTED]', $report['baseUrl']);
+        $rendered = Doctor::render($report) . Doctor::toJson($report);
+        self::assertStringNotContainsString('hunter2-password', $rendered);
+        self::assertStringNotContainsString('leaked-token', $rendered);
+    }
+
+    /**
+     * @dataProvider urlsToRedact
+     */
+    public function testRedactUrl(string $url, string $expected): void
+    {
+        self::assertSame($expected, Doctor::redactUrl($url));
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string}>
+     */
+    public static function urlsToRedact(): array
+    {
+        return [
+            'clean' => ['https://argus.example.com/base', 'https://argus.example.com/base'],
+            'user and password' => ['https://user:secret@argus.example.com', 'https://[REDACTED]@argus.example.com'],
+            'user only' => ['http://token@127.0.0.1:8080', 'http://[REDACTED]@127.0.0.1:8080'],
+            'no scheme' => ['user:secret@argus.example.com', '[REDACTED]@argus.example.com'],
+            'at sign in the path is kept' => ['https://argus.example.com/a@b', 'https://argus.example.com/a@b'],
+            'query' => ['https://argus.example.com/?apiKey=secret', 'https://argus.example.com/?[REDACTED]'],
+            'fragment' => ['https://argus.example.com/#secret', 'https://argus.example.com/?[REDACTED]'],
+            'control characters' => ["https://argus.example.com/\r\nX: y", 'https://argus.example.com/%0D%0AX: y'],
+            'long' => ['https://argus.example.com/' . str_repeat('a', 300), 'https://argus.example.com/' . str_repeat('a', 174) . '...'],
+        ];
+    }
+
+    public function testJsonReportSurvivesInvalidUtf8(): void
+    {
+        $report = $this->doctor([self::response(200)])->run(['network' => false, 'baseUrl' => "ftp://argus.example.com/\xff\xfe"]);
+
+        $json = Doctor::toJson($report);
+        self::assertIsString($json);
+        $decoded = json_decode($json, true);
+        self::assertIsArray($decoded);
+        self::assertSame("ftp://argus.example.com/\u{FFFD}\u{FFFD}", $decoded['baseUrl']);
+    }
+
+    /**
+     * @dataProvider resolvers
+     */
+    public function testResolverCheck(int $features, string $ares, string $expectedStatus, string $expectedText): void
+    {
+        if (!defined('CURL_VERSION_ASYNCHDNS')) {
+            self::markTestSkipped('ext-curl is not loaded.');
+        }
+
+        $check = Doctor::assessResolver($features, $ares);
+
+        self::assertSame('dns', $check['id']);
+        self::assertSame($expectedStatus, $check['status']);
+        self::assertStringContainsString($expectedText, $check['message']);
+        self::assertStringContainsString('options timeout:1 attempts:2', $check['message']);
+    }
+
+    /**
+     * @return array<string, array{0: int, 1: string, 2: string, 3: string}>
+     */
+    public static function resolvers(): array
+    {
+        $async = defined('CURL_VERSION_ASYNCHDNS') ? (int) constant('CURL_VERSION_ASYNCHDNS') : 0;
+
+        return [
+            'synchronous' => [0, '', Doctor::WARN, 'resolves host names synchronously'],
+            'threaded' => [$async, '', Doctor::OK, 'Asynchronous DNS (threaded resolver)'],
+            'c-ares' => [$async, '1.34.5', Doctor::OK, 'Asynchronous DNS (c-ares 1.34.5)'],
+        ];
+    }
+
+    public function testReportIncludesTheResolverOfThisHost(): void
+    {
+        if (!extension_loaded('curl')) {
+            self::markTestSkipped('ext-curl is not loaded.');
+        }
+
+        $report = $this->doctor([self::response(200)])->run(['network' => false]);
+
+        self::assertContains(self::check($report, 'dns')['status'], [Doctor::OK, Doctor::WARN]);
+    }
+
     public function testInsecureEndpointIsRefusedBeforeAnyRequest(): void
     {
         $report = $this->doctor([self::response(200)])->run(['baseUrl' => 'http://argus.example.com', 'apiKey' => self::KEY]);

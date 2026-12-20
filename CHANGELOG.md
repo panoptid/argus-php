@@ -5,6 +5,74 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `strictConfig` option of the Yii2 component and param of the Yii3 factory (default
+  `false`). Set it to `true` to throw `InvalidConfigException` for an invalid
+  configuration, as before.
+- `DialCodeMap::callingCodes()`: the calling codes of a country, from the server
+  tables.
+- `CircuitBreaker::namespaceFor()` and `CircuitBreaker::MAX_OPEN_SECONDS`.
+- `argus-doctor` reports how libcurl resolves host names (threaded resolver, c-ares
+  or synchronous) and gives `/etc/resolv.conf` timeout advice; the README documents
+  it under Timeouts.
+- The HMAC golden vectors shared with the Go and .NET SDKs are part of the test suite
+  and the README.
+
+### Changed
+
+- Yii2 and Yii3 build the client lazily, inside the first request that needs it. An
+  invalid configuration there (a missing API key or HMAC secret, a plain `http://`
+  endpoint, an unknown option) no longer throws, which turned that request into an
+  HTTP 500. It is logged at `error` level and the client fails open until the
+  configuration is fixed. In Yii3, an object passed as `cache` that is not a PSR-16
+  cache is logged and ignored.
+- Phone numbers written without `+` or `00` are read only in the known country
+  (`phone_country_iso`, else `defaultCountryIso`): its trunk rule first, then digits
+  that already start with its calling code, then its calling code put in front, each
+  with a length check. Another country's calling code is never guessed: `2025550123`
+  with `US` is `+12025550123` (it was `+2025550123`, Egypt), `8123456789` with `ID` is
+  `+628123456789` (it was `+8123456789`, Japan). Digits that fit none of these
+  readings give no phone signals. Without a known country, digits are still read as
+  an international number. Some inputs therefore get a different E.164 form, and so
+  a different hash; with the Yii2 default `RU`, a foreign number typed without `+` no
+  longer produces phone signals.
+- `phone_country_iso` is derived from the phone number first; the value passed by the
+  caller is the fallback, as in the Go and .NET SDKs.
+- The circuit breaker is namespaced by SHA-256 of the base URL and the API key (24
+  hexadecimal characters, as in Go and .NET) instead of SHA-1 of the base URL, so two
+  applications with different keys on one shared cache no longer share a breaker.
+  Existing breaker state is forgotten once on upgrade.
+- `lookup()` (the public route, which needs no API key) no longer consults or opens
+  the circuit breaker, as in Go and .NET.
+- Deferred outcomes that fail with a transport error are retried once, and every
+  flush that drops outcomes logs one `warning` with their count.
+
+### Fixed
+
+- `phone_prefix` never exposes more than all but the last four digits of the number:
+  `+6831234` sends `+683`, and the prefix is omitted when fewer than two digits would
+  remain.
+- `argus-doctor --json` reports an encoding failure on standard error with exit
+  status 2 instead of printing an empty line, and replaces invalid UTF-8 in the report.
+
+### Security
+
+- An open period read from a shared cache is trusted for one hour at most, and
+  `CircuitBreaker::open()` caps its argument at one hour, so a corrupt or hostile
+  cache entry cannot disable Argus for longer.
+- The cURL transport never sends a loopback endpoint (`localhost`, `127.0.0.0/8`,
+  `[::1]`) through a proxy from the environment.
+- A process created by `pcntl_fork()` never reuses the cURL handle, the connection or
+  the persistent share handle of its parent.
+- JSON responses are decoded with a nesting limit of 16.
+- `argus-doctor` redacts credentials, the query and the fragment of a refused base
+  URL before printing it.
+- GitHub Actions are pinned to full commit SHAs, and checkout does not persist the
+  token.
+
 ## [1.0.0] - 2026-12-20
 
 First public release of `panoptid/argus-php`.
@@ -65,4 +133,5 @@ First public release of `panoptid/argus-php`.
 - Secrets are redacted from logs, `var_dump()` output and, on PHP 8.2 and later,
   stack traces (`#[\SensitiveParameter]`).
 
+[Unreleased]: https://github.com/panoptid/argus-php/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/panoptid/argus-php/releases/tag/v1.0.0

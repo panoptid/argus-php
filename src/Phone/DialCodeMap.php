@@ -144,20 +144,75 @@ final class DialCodeMap
     }
 
     /**
+     * Digits at the end of a number that a phone prefix never reveals.
+     */
+    public const HIDDEN_DIGITS = 4;
+
+    /**
+     * @var array<string, list<string>>|null ISO country => calling codes, built on first use.
+     */
+    private static ?array $callingCodes = null;
+
+    /**
      * Returns the k-anonymous prefix of an E.164 number: "+" and its first 2 to 7 digits.
      *
      * Argus rejects a prefix of 8 or more digits as personal data, so $digits is clamped
-     * to 2..7 whatever the caller passes.
+     * to 2..7 whatever the caller passes. The last HIDDEN_DIGITS digits always stay
+     * hidden as well: the prefix of a short number (a seven-digit Pacific numbering plan,
+     * a service number) is cut to its first length - 4 digits, so "+6831234" gives at
+     * most "+683", never the whole number. Null when fewer than two digits would remain.
      */
     public static function safePrefix(string $e164, int $digits = 5): ?string
     {
-        $count = max(2, min($digits, 7));
         $onlyDigits = ltrim($e164, '+');
-        if (strlen($onlyDigits) < 2) {
+        $count = min(max(2, min($digits, 7)), strlen($onlyDigits) - self::HIDDEN_DIGITS);
+        if ($count < 2) {
             return null;
         }
         $prefix = '+' . substr($onlyDigits, 0, $count);
 
         return preg_match('/\A\+[1-9][0-9]{1,6}\z/', $prefix) === 1 ? $prefix : null;
+    }
+
+    /**
+     * Country calling codes of an ISO 3166-1 alpha-2 country, derived from the same tables.
+     *
+     * "US" and the other North American Numbering Plan countries give "1", "RU" and "KZ"
+     * give "7", "GB" and the Crown Dependencies give "44". A country with more than one
+     * code (Saint Helena: 247 and 290) gives all of them, in table order.
+     *
+     * @return list<string> Empty for an unknown or malformed country code.
+     */
+    public static function callingCodes(string $countryIso): array
+    {
+        if (self::$callingCodes === null) {
+            $pairs = [['US', '1']];
+            foreach (self::TWO_DIGIT as $prefix => $iso) {
+                // "+7" is one zone split by its second digit: 70 to 79 are prefixes, not codes.
+                $code = (string) $prefix;
+                $pairs[] = [$iso, $code[0] === '7' ? '7' : $code];
+            }
+            foreach (self::THREE_DIGIT as $prefix => $iso) {
+                $pairs[] = [$iso, (string) $prefix];
+            }
+            foreach (self::UK_CROWN_DEPENDENCY as $iso) {
+                $pairs[] = [$iso, '44'];
+            }
+            foreach (self::NANP_NON_US as $iso) {
+                $pairs[] = [$iso, '1'];
+            }
+
+            $codes = [];
+            foreach ($pairs as [$iso, $code]) {
+                if (!isset($codes[$iso]) || !in_array($code, $codes[$iso], true)) {
+                    $codes[$iso][] = $code;
+                }
+            }
+            self::$callingCodes = $codes;
+        }
+
+        $iso = strtr(trim($countryIso), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+
+        return self::$callingCodes[$iso] ?? [];
     }
 }

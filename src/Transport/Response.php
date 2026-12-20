@@ -12,6 +12,12 @@ namespace Panoptid\Argus\Transport;
  */
 final class Response
 {
+    /**
+     * Nesting limit of a decoded body. Argus answers are a few levels deep; a deeper
+     * document is refused instead of costing stack and memory.
+     */
+    public const MAX_JSON_DEPTH = 16;
+
     private int $statusCode;
 
     /**
@@ -95,7 +101,8 @@ final class Response
     }
 
     /**
-     * The body decoded as a JSON object or array, or null when it is anything else.
+     * The body decoded as a JSON object or array, or null when it is anything else,
+     * including a document nested deeper than MAX_JSON_DEPTH levels.
      *
      * @return array<mixed>|null
      */
@@ -104,7 +111,7 @@ final class Response
         if (!$this->decoded) {
             $this->decoded = true;
             if ($this->body !== '') {
-                $value = json_decode($this->body, true);
+                $value = json_decode($this->body, true, self::MAX_JSON_DEPTH);
                 $this->decodedBody = is_array($value) ? $value : null;
             }
         }

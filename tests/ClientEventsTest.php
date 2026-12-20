@@ -300,7 +300,17 @@ final class ClientEventsTest extends ClientTestCase
 
     public function testFlushReportsOnlyAcceptedOutcomesAndNeverThrows(): void
     {
-        $this->transport->queue(FakeTransport::accepted(), FakeTransport::problem(503, 'Service Unavailable'), new \RuntimeException('down'), FakeTransport::accepted());
+        $this->transport->queue(
+            FakeTransport::accepted(),
+            // A transport error is retried once...
+            new \RuntimeException('down'),
+            FakeTransport::accepted(),
+            // ...an HTTP error is not...
+            FakeTransport::problem(503, 'Service Unavailable'),
+            // ...and a second transport error drops the outcome.
+            Response::transportError('timeout'),
+            Response::transportError('timeout')
+        );
         $client = $this->client(['deferEvents' => true, 'breakerFailureThreshold' => 10]);
         for ($i = 0; $i < 4; $i++) {
             $client->recordOtpVerify(self::ID);
@@ -308,7 +318,40 @@ final class ClientEventsTest extends ClientTestCase
 
         self::assertSame(2, $client->flushDeferredEvents());
         self::assertSame(0, $client->countDeferredEvents());
-        self::assertSame(4, $this->transport->count());
+        self::assertSame(6, $this->transport->count());
+
+        $dropped = array_values(array_filter(
+            $this->logger->messages('warning'),
+            static function (string $message): bool {
+                return strpos($message, 'deferred outcome(s) dropped') !== false;
+            }
+        ));
+        self::assertSame(['Argus /v1/events: 2 of 4 deferred outcome(s) dropped'], $dropped);
+    }
+
+    public function testFlushDoesNotRetryOnceTheBreakerIsOpen(): void
+    {
+        $this->transport->always(Response::transportError('connection refused'));
+        $client = $this->client(['deferEvents' => true, 'breakerFailureThreshold' => 1]);
+        $client->recordOtpVerify(self::ID);
+        $client->recordOtpVerify(self::ID);
+
+        self::assertSame(0, $client->flushDeferredEvents());
+        self::assertSame(1, $this->transport->count(), 'the first failure opened the breaker');
+        self::assertContains('Argus /v1/events: 2 of 2 deferred outcome(s) dropped', $this->logger->messages('warning'));
+    }
+
+    public function testASuccessfulFlushLogsNothing(): void
+    {
+        $this->transport->always(FakeTransport::accepted());
+        $client = $this->client(['deferEvents' => true]);
+        $client->recordOtpVerify(self::ID);
+        $client->recordOtpVerify(self::ID);
+
+        self::assertSame(2, $client->flushDeferredEvents());
+        self::assertSame([], $this->logger->messages('warning'));
+        self::assertSame(0, $client->flushDeferredEvents(), 'an empty queue is a no-op');
+        self::assertSame([], $this->logger->messages('warning'));
     }
 
     public function testDeferredQueueIsBounded(): void
@@ -340,6 +383,7 @@ final class ClientEventsTest extends ClientTestCase
         self::assertSame(0, $client->flushDeferredEvents());
         self::assertSame(0, $this->transport->count());
         self::assertSame(0, $client->countDeferredEvents());
+        self::assertContains('Argus /v1/events: 1 of 1 deferred outcome(s) dropped', $this->logger->messages('warning'));
     }
 
     public function testCustomEventsTimeout(): void

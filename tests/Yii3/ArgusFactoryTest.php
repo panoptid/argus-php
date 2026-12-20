@@ -123,12 +123,13 @@ final class ArgusFactoryTest extends TestCase
         $declared = array_keys($group);
         sort($options);
         sort($declared);
-        $expected = array_merge($options, ['cache', 'logger']);
+        $expected = array_merge($options, ['cache', 'logger', 'strictConfig']);
         sort($expected);
         self::assertSame($expected, $declared);
 
         self::assertSame('Psr\SimpleCache\CacheInterface', $group['cache']);
         self::assertSame('Psr\Log\LoggerInterface', $group['logger']);
+        self::assertFalse($group['strictConfig']);
         foreach ($options as $option) {
             self::assertNull($group[$option], $option . ' defaults to "environment, then SDK default"');
         }
@@ -211,12 +212,53 @@ final class ArgusFactoryTest extends TestCase
         self::assertSame('https://api.panoptid.online', $config->getBaseUrl());
     }
 
-    public function testMissingCredentialsFailAtContainerBuildTime(): void
+    public function testMissingCredentialsFailAtContainerBuildTimeInStrictMode(): void
     {
+        $params = self::loadParams()[ArgusFactory::PARAMS_KEY];
+        $params['strictConfig'] = true;
+
         $this->expectException(InvalidConfigException::class);
         $this->expectExceptionMessage('Argus requires apiKey and hmacSecret when enabled.');
 
-        ArgusFactory::fromContainer(self::container([]), self::loadParams()[ArgusFactory::PARAMS_KEY]);
+        ArgusFactory::fromContainer(self::container([]), $params);
+    }
+
+    public function testMissingCredentialsGiveAFailOpenClientAndAnErrorByDefault(): void
+    {
+        $logger = new RecordingLogger();
+        $transport = new FakeTransport();
+        $params = self::loadParams()[ArgusFactory::PARAMS_KEY];
+        $params['transport'] = 'argus.transport';
+
+        $client = ArgusFactory::fromContainer(
+            self::container(['Psr\Log\LoggerInterface' => $logger, 'argus.transport' => $transport]),
+            $params
+        );
+
+        self::assertFalse($client->getConfig()->isEnabled());
+        self::assertTrue($client->evaluateOtpSend(['ip' => '203.0.113.7'])->isFailOpen());
+        self::assertSame(0, $transport->count());
+
+        $errors = $logger->messages('error');
+        self::assertCount(1, $errors);
+        self::assertStringStartsWith('Argus configuration error: Argus requires apiKey and hmacSecret when enabled.', $errors[0]);
+        self::assertStringContainsString('strictConfig', $errors[0]);
+    }
+
+    public function testTheErrorOfAnInvalidConfigurationNeverShowsTheSecrets(): void
+    {
+        $logger = new RecordingLogger();
+
+        ArgusFactory::create(
+            ['apiKey' => self::KEY, 'hmacSecret' => self::SECRET, 'baseUrl' => 'ftp://' . self::KEY . '@argus.example.com'],
+            null,
+            $logger
+        );
+
+        $errors = $logger->messages('error');
+        self::assertCount(1, $errors);
+        self::assertStringNotContainsString(self::KEY, $logger->all());
+        self::assertStringNotContainsString(self::SECRET, $logger->all());
     }
 
     public function testDisabledClientNeedsNoCredentials(): void
@@ -314,19 +356,45 @@ final class ArgusFactoryTest extends TestCase
         self::assertNotSame([], $logger->records);
     }
 
-    public function testAnObjectThatIsNotACacheIsRejected(): void
+    public function testAnObjectThatIsNotACacheIsRejectedInStrictMode(): void
     {
         $this->expectException(InvalidConfigException::class);
 
-        ArgusFactory::create(['apiKey' => self::KEY, 'hmacSecret' => self::SECRET], new \stdClass());
+        ArgusFactory::create(['apiKey' => self::KEY, 'hmacSecret' => self::SECRET, 'strictConfig' => true], new \stdClass());
     }
 
-    public function testUnknownParamIsRejected(): void
+    public function testAnObjectThatIsNotACacheIsIgnoredWithAnErrorByDefault(): void
+    {
+        $logger = new RecordingLogger();
+
+        $client = ArgusFactory::create(['apiKey' => self::KEY, 'hmacSecret' => self::SECRET], new \stdClass(), $logger);
+
+        self::assertTrue($client->getConfig()->isEnabled(), 'only the cache is ignored');
+        $errors = $logger->messages('error');
+        self::assertCount(1, $errors);
+        self::assertStringContainsString('The cache is ignored', $errors[0]);
+    }
+
+    public function testUnknownParamIsRejectedInStrictMode(): void
     {
         $this->expectException(InvalidConfigException::class);
         $this->expectExceptionMessage('timeout');
 
-        ArgusFactory::create(['apiKey' => self::KEY, 'hmacSecret' => self::SECRET, 'timeout' => 500]);
+        ArgusFactory::create(['apiKey' => self::KEY, 'hmacSecret' => self::SECRET, 'timeout' => 500, 'strictConfig' => '1']);
+    }
+
+    public function testUnknownParamDisablesTheClientWithAnErrorByDefault(): void
+    {
+        $logger = new RecordingLogger();
+        $transport = new FakeTransport();
+
+        $client = ArgusFactory::create(['apiKey' => self::KEY, 'hmacSecret' => self::SECRET, 'timeout' => 500], null, $logger, $transport);
+
+        self::assertFalse($client->getConfig()->isEnabled());
+        self::assertTrue($client->evaluateLoginAttempt([])->isFailOpen());
+        self::assertSame(0, $transport->count());
+        self::assertCount(1, $logger->messages('error'));
+        self::assertStringContainsString('timeout', $logger->messages('error')[0]);
     }
 
     public function testClientIpFromAPsr7Request(): void

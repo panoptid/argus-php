@@ -202,14 +202,20 @@ final class ClientNetIntelTest extends ClientTestCase
         ];
     }
 
-    public function testOpenBreakerSkipsNetIntelAndLookup(): void
+    public function testOpenBreakerSkipsNetIntelButNotLookup(): void
     {
+        $body = ['ip' => '8.8.8.8', 'country' => ['iso_code' => 'US']];
+        $this->transport->queue(self::json($body));
         $client = $this->client();
         $client->getCircuitBreaker()->open(30);
 
         self::assertNull($client->netIntel('8.8.8.8'));
-        self::assertNull($client->lookup('8.8.8.8'));
         self::assertSame(0, $this->transport->count());
+
+        // The public route needs no API key: a breaker opened for the key, by a 401 for
+        // example, must not hide it. Go and .NET behave the same way.
+        self::assertSame($body, $client->lookup('8.8.8.8'));
+        self::assertSame(1, $this->transport->count());
     }
 
     public function testLookupIsPublicAndSendsNoApiKey(): void
@@ -230,30 +236,52 @@ final class ClientNetIntelTest extends ClientTestCase
     /**
      * @dataProvider lookupNonAnswers
      */
-    public function testLookupTreatsPrivateAndUnknownAddressesAsNoData(Response $response, bool $breakerOpens, int $expectedLogRecords): void
+    public function testLookupTreatsPrivateAndUnknownAddressesAsNoData(Response $response, int $expectedLogRecords): void
     {
         $this->transport->queue($response);
         $client = $this->client(['breakerFailureThreshold' => 1]);
 
         self::assertNull($client->lookup(self::IP));
-        self::assertSame($breakerOpens, $client->getCircuitBreaker()->isOpen());
+        // Lookup never touches the circuit breaker of the API key.
+        self::assertFalse($client->getCircuitBreaker()->isOpen());
         self::assertCount($expectedLogRecords, $this->logger->records);
+        foreach ($this->logger->records as $record) {
+            self::assertSame('warning', $record['level']);
+            self::assertSame('lookup', $record['context']['operation'] ?? null);
+        }
     }
 
     /**
-     * @return array<string, array{0: Response, 1: bool, 2: int}>
+     * @return array<string, array{0: Response, 1: int}>
      */
     public static function lookupNonAnswers(): array
     {
         return [
-            'private address' => [FakeTransport::problem(400, 'Bad Request'), false, 0],
-            'unknown address' => [FakeTransport::problem(404, 'Not Found'), false, 0],
+            'private address' => [FakeTransport::problem(400, 'Bad Request'), 0],
+            'unknown address' => [FakeTransport::problem(404, 'Not Found'), 0],
             // The public route is limited per client address: it says nothing about the API key.
-            'rate limited' => [FakeTransport::problem(429, 'Too Many Requests'), false, 1],
-            'server error' => [FakeTransport::problem(502, 'Bad Gateway'), true, 2],
-            'transport error' => [Response::transportError('curl error 7'), true, 2],
-            'not JSON' => [new Response(200, [], 'pong'), true, 2],
+            'rate limited' => [FakeTransport::problem(429, 'Too Many Requests'), 1],
+            'server error' => [FakeTransport::problem(502, 'Bad Gateway'), 1],
+            'transport error' => [Response::transportError('curl error 7'), 1],
+            'not JSON' => [new Response(200, [], 'pong'), 1],
         ];
+    }
+
+    public function testFailingLookupsDoNotBlockEvaluate(): void
+    {
+        $this->transport->queue(
+            FakeTransport::problem(502, 'Bad Gateway'),
+            FakeTransport::problem(502, 'Bad Gateway'),
+            Response::transportError('curl error 28')
+        );
+        $client = $this->client(['breakerFailureThreshold' => 1]);
+
+        for ($i = 0; $i < 3; $i++) {
+            self::assertNull($client->lookup(self::IP));
+        }
+
+        self::assertFalse($client->getCircuitBreaker()->isOpen());
+        self::assertSame(0, $client->getCircuitBreaker()->getRemainingOpenSeconds());
     }
 
     public function testDisabledClientAnswersNull(): void

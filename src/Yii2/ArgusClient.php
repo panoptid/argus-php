@@ -9,6 +9,7 @@ use Panoptid\Argus\Client;
 use Panoptid\Argus\Config;
 use Panoptid\Argus\Crypto\EntityHasher;
 use Panoptid\Argus\Dto\Decision;
+use Panoptid\Argus\Exception\InvalidConfigException as ArgusConfigException;
 use Panoptid\Argus\Log\LoggerAdapter;
 use Panoptid\Argus\Phone\DefaultPhoneNormalizer;
 use Panoptid\Argus\Phone\DialCodeMap;
@@ -37,6 +38,13 @@ use yii\web\Request;
  *
  * Public properties are read on every call, not copied once in init(), so changing
  * one at run time (`Yii::$app->argus->enabled = false`) takes effect immediately.
+ *
+ * Yii creates the component on first use, which is usually the first OTP request. A
+ * missing or invalid setting (an unset ARGUS_API_KEY, for which getenv() returns false)
+ * therefore does not throw there by default: it is logged at error level, with the
+ * category "<class>::config", and the component fails open as if it were disabled.
+ * Set strictConfig to true to get yii\base\InvalidConfigException instead, for
+ * example in tests or in a bootstrap that builds the component eagerly.
  *
  * @property-read Client $coreClient The framework-agnostic client behind this component.
  */
@@ -132,6 +140,12 @@ class ArgusClient extends Component
     public $persistentConnections = true;
 
     /**
+     * @var bool|int|string Throw yii\base\InvalidConfigException for an invalid configuration
+     *      of an enabled component instead of logging an error and failing open.
+     */
+    public $strictConfig = false;
+
+    /**
      * @var \yii\caching\CacheInterface|string|null Cache that carries circuit breaker state between
      *      requests: a component id, an instance, or null to disable the breaker.
      */
@@ -160,14 +174,20 @@ class ArgusClient extends Component
     private ?array $coreSnapshot = null;
 
     /**
+     * Configuration error logged last, so that it is reported once, not on every call.
+     */
+    private ?string $reportedConfigError = null;
+
+    /**
      * Validates the configuration when the component is enabled.
      *
-     * A disabled component never throws, so the same configuration file works in
-     * environments that have no Argus credentials.
+     * An invalid configuration is logged at error level and makes every call fail open;
+     * with strictConfig it throws instead. A disabled component accepts anything, so the
+     * same configuration file works in environments that have no Argus credentials.
      *
      * @return void
      *
-     * @throws InvalidConfigException
+     * @throws InvalidConfigException Only with strictConfig.
      */
     public function init()
     {
@@ -180,21 +200,14 @@ class ArgusClient extends Component
             return;
         }
 
-        if (!is_string($this->apiKey) || trim($this->apiKey) === ''
-            || !is_string($this->hmacSecret) || $this->hmacSecret === ''
-        ) {
-            throw new InvalidConfigException('ArgusClient requires apiKey and hmacSecret when enabled.');
+        $error = $this->configurationError($this->collectOptions());
+        if ($error === null) {
+            return;
         }
-        if (!is_string($this->hmacKeyVersion) || !EntityHasher::isValidKeyVersion($this->hmacKeyVersion)) {
-            throw new InvalidConfigException('ArgusClient::hmacKeyVersion must match ^v[1-9][0-9]*$.');
+        if ($this->isStrictConfig()) {
+            throw new InvalidConfigException($error);
         }
-
-        try {
-            Config::fromArray($this->collectOptions());
-        } catch (\Throwable $e) {
-            // SDK configuration messages never contain a secret.
-            throw new InvalidConfigException('ArgusClient: ' . $e->getMessage());
-        }
+        $this->reportConfigError($error);
     }
 
     /**
@@ -409,7 +422,10 @@ class ArgusClient extends Component
     /**
      * Returns the framework-agnostic client, rebuilt whenever a public property changed.
      *
-     * @throws \Panoptid\Argus\Exception\InvalidConfigException When the current property values are invalid.
+     * When the current property values are invalid, the client is a disabled one, which
+     * fails open without touching the network, and the problem is logged at error level.
+     *
+     * @throws ArgusConfigException Only with strictConfig, when the property values are invalid.
      */
     public function getCoreClient(): Client
     {
@@ -419,10 +435,21 @@ class ArgusClient extends Component
             '@transport' => $this->transport,
             '@stateStore' => $this->stateStore,
             '@phoneNormalizer' => $this->phoneNormalizer,
+            '@strictConfig' => $this->isStrictConfig(),
         ];
 
         if ($this->core === null || $snapshot !== $this->coreSnapshot) {
-            $this->core = $this->createCoreClient(Config::fromArray($options));
+            try {
+                $config = Config::fromArray($options);
+                $this->reportedConfigError = null;
+            } catch (ArgusConfigException $e) {
+                if ($this->isStrictConfig()) {
+                    throw $e;
+                }
+                $this->reportConfigError($this->configurationError($options) ?? 'ArgusClient: ' . $e->getMessage());
+                $config = Config::disabled();
+            }
+            $this->core = $this->createCoreClient($config);
             $this->coreSnapshot = $snapshot;
         }
 
@@ -534,15 +561,82 @@ class ArgusClient extends Component
 
     private function isEnabled(): bool
     {
-        $enabled = $this->enabled;
-        if (is_bool($enabled)) {
-            return $enabled;
+        return self::flag($this->enabled);
+    }
+
+    private function isStrictConfig(): bool
+    {
+        return self::flag($this->strictConfig);
+    }
+
+    /**
+     * @param mixed $value
+     */
+    private static function flag($value): bool
+    {
+        if (is_bool($value)) {
+            return $value;
         }
-        if (is_string($enabled)) {
-            return in_array(EntityHasher::asciiLower(trim($enabled)), ['1', 'true', 'yes', 'on'], true);
+        if (is_string($value)) {
+            return in_array(EntityHasher::asciiLower(trim($value)), ['1', 'true', 'yes', 'on'], true);
         }
 
-        return (bool) $enabled;
+        return (bool) $value;
+    }
+
+    /**
+     * Why the options of an enabled component are invalid, or null when they are valid.
+     *
+     * SDK configuration messages never contain a secret.
+     *
+     * @param array<string, mixed> $options
+     */
+    private function configurationError(array $options): ?string
+    {
+        if (!is_string($this->apiKey) || trim($this->apiKey) === ''
+            || !is_string($this->hmacSecret) || $this->hmacSecret === ''
+        ) {
+            return 'ArgusClient requires apiKey and hmacSecret when enabled.';
+        }
+        if (!is_string($this->hmacKeyVersion) || !EntityHasher::isValidKeyVersion($this->hmacKeyVersion)) {
+            return 'ArgusClient::hmacKeyVersion must match ^v[1-9][0-9]*$.';
+        }
+
+        try {
+            Config::fromArray($options);
+        } catch (\Throwable $e) {
+            return 'ArgusClient: ' . $e->getMessage();
+        }
+
+        return null;
+    }
+
+    /**
+     * Logs an invalid configuration once, at error level: the component then protects
+     * nothing, which must never go unnoticed.
+     */
+    private function reportConfigError(string $error): void
+    {
+        if ($this->reportedConfigError === $error) {
+            return;
+        }
+        $this->reportedConfigError = $error;
+
+        try {
+            $secrets = [];
+            foreach ([$this->apiKey, $this->hmacSecret] as $secret) {
+                if (is_string($secret)) {
+                    $secrets[] = $secret;
+                }
+            }
+            $message = (new LoggerAdapter(null, $secrets))->redact(
+                $error . ' Argus is disabled: every call fails open until the configuration is fixed.'
+                . ' Set strictConfig to true to throw instead.'
+            );
+            Yii::error($message, get_class($this) . '::config');
+        } catch (\Throwable $ignored) {
+            // Logging must never break an OTP or login flow.
+        }
     }
 
     /**

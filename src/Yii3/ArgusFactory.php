@@ -8,6 +8,8 @@ use Panoptid\Argus\CircuitBreaker\Psr16StateStore;
 use Panoptid\Argus\CircuitBreaker\StateStoreInterface;
 use Panoptid\Argus\Client;
 use Panoptid\Argus\Config;
+use Panoptid\Argus\Exception\InvalidConfigException;
+use Panoptid\Argus\Log\LoggerAdapter;
 use Panoptid\Argus\Phone\PhoneNormalizerInterface;
 use Panoptid\Argus\Transport\TransportInterface;
 
@@ -22,6 +24,12 @@ use Panoptid\Argus\Transport\TransportInterface;
  * is required, and the PSR-16 cache and PSR-3 logger are optional: when the container
  * has no cache the breaker falls back to APCu or process memory, and when it has no
  * logger only errors are reported, through error_log().
+ *
+ * A container builds the client on first use, which is usually the first OTP request.
+ * An invalid configuration (a missing ARGUS_API_KEY, an unknown option) therefore does
+ * not throw by default: it is logged at error level and the factory returns a disabled
+ * client, which fails open. Set the param "strictConfig" to true to get
+ * InvalidConfigException instead, for example in tests or in an eager bootstrap check.
  */
 final class ArgusFactory
 {
@@ -34,9 +42,9 @@ final class ArgusFactory
     public const LOGGER_SERVICE = 'Psr\Log\LoggerInterface';
 
     /**
-     * Params that select collaborators instead of configuring the client.
+     * Params that select collaborators or steer the factory instead of configuring the client.
      */
-    private const SERVICE_PARAMS = ['cache', 'logger', 'transport', 'stateStore', 'phoneNormalizer'];
+    private const SERVICE_PARAMS = ['cache', 'logger', 'transport', 'stateStore', 'phoneNormalizer', 'strictConfig'];
 
     /**
      * Builds a client from a params array.
@@ -46,13 +54,18 @@ final class ArgusFactory
      * out of configuration files: leave "apiKey" and "hmacSecret" null and set
      * ARGUS_API_KEY and ARGUS_HMAC_SECRET.
      *
-     * @param array<string, mixed> $params Client options (see the README "Configuration" table).
+     * An invalid configuration is logged at error level and gives a disabled client that
+     * fails open, unless $params["strictConfig"] is true: then it throws. A $cache that is
+     * not a PSR-16 cache is likewise logged and ignored, or thrown with strictConfig.
+     *
+     * @param array<string, mixed> $params Client options (see the README "Configuration" table),
+     *                                     plus "strictConfig" (bool, default false).
      * @param object|null $cache A PSR-16 cache (Psr\SimpleCache\CacheInterface) that shares
      *                           circuit breaker state between requests.
      * @param object|callable|null $logger A PSR-3 logger (Psr\Log\LoggerInterface), or a callable
      *                                     `function (string $level, string $message, array $context): void`.
      *
-     * @throws \Panoptid\Argus\Exception\InvalidConfigException
+     * @throws InvalidConfigException Only with strictConfig.
      */
     public static function create(
         #[\SensitiveParameter]
@@ -70,12 +83,39 @@ final class ArgusFactory
             }
         }
         $options += Config::envOptions();
+        $strict = self::flag($params['strictConfig'] ?? false);
 
         if ($stateStore === null && $cache !== null) {
-            $stateStore = new Psr16StateStore($cache);
+            try {
+                $stateStore = new Psr16StateStore($cache);
+            } catch (InvalidConfigException $e) {
+                if ($strict) {
+                    throw $e;
+                }
+                self::reportConfigError(
+                    $logger,
+                    $options,
+                    $e->getMessage() . ' The cache is ignored: circuit breaker state falls back to APCu or process memory.'
+                );
+            }
         }
 
-        return new Client(Config::fromArray($options), $transport, $stateStore, $logger, $phoneNormalizer);
+        try {
+            $config = Config::fromArray($options);
+        } catch (InvalidConfigException $e) {
+            if ($strict) {
+                throw $e;
+            }
+            self::reportConfigError(
+                $logger,
+                $options,
+                $e->getMessage() . ' Argus is disabled: every call fails open until the configuration is fixed.'
+                . ' Set the param strictConfig to true to throw instead.'
+            );
+            $config = Config::disabled();
+        }
+
+        return new Client($config, $transport, $stateStore, $logger, $phoneNormalizer);
     }
 
     /**
@@ -89,7 +129,7 @@ final class ArgusFactory
      * @param object $container A PSR-11 container (Psr\Container\ContainerInterface).
      * @param array<string, mixed> $params
      *
-     * @throws \Panoptid\Argus\Exception\InvalidConfigException
+     * @throws InvalidConfigException Only with the param strictConfig.
      */
     public static function fromContainer(
         object $container,
@@ -138,6 +178,43 @@ final class ArgusFactory
         } catch (\Throwable $e) {
             return null;
         }
+    }
+
+    /**
+     * Logs a configuration problem at error level (through error_log() when there is no
+     * logger), with the secrets of $options masked.
+     *
+     * @param object|callable|null $logger
+     * @param array<string, mixed> $options
+     */
+    private static function reportConfigError(
+        $logger,
+        #[\SensitiveParameter]
+        array $options,
+        string $message
+    ): void {
+        $secrets = [];
+        foreach (['apiKey', 'hmacSecret'] as $name) {
+            if (is_string($options[$name] ?? null)) {
+                $secrets[] = $options[$name];
+            }
+        }
+        (new LoggerAdapter($logger, $secrets))->error('Argus configuration error: ' . $message, ['operation' => 'config']);
+    }
+
+    /**
+     * @param mixed $value
+     */
+    private static function flag($value): bool
+    {
+        if (is_bool($value)) {
+            return $value;
+        }
+        if (is_string($value)) {
+            return in_array(strtr(trim($value), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), ['1', 'true', 'yes', 'on'], true);
+        }
+
+        return is_int($value) && $value !== 0;
     }
 
     /**

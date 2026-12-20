@@ -57,6 +57,23 @@ final class RepositoryHygieneTest extends TestCase
         }
     }
 
+    public function testWorkflowActionsArePinnedToACommit(): void
+    {
+        $checked = 0;
+        foreach (self::repositoryFiles() as $path => $contents) {
+            if (strpos($path, '.github/workflows/') !== 0) {
+                continue;
+            }
+            preg_match_all('/^\s*(?:-\s*)?uses:\s*(\S+)/m', $contents, $matches);
+            foreach ($matches[1] as $action) {
+                $checked++;
+                // A tag can be moved to other code; a full commit SHA cannot.
+                self::assertMatchesRegularExpression('/\A[A-Za-z0-9_.\-]+\/[A-Za-z0-9_.\-\/]+@[0-9a-f]{40}\z/', $action, $path);
+            }
+        }
+        self::assertGreaterThan(0, $checked);
+    }
+
     public function testNoPrivateInfrastructureIsNamed(): void
     {
         $forbidden = [
