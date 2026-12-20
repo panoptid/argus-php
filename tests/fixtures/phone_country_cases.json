@@ -1,0 +1,320 @@
+{
+    "description": "Country resolution cases shared with the Argus server test suite. Every prefix must resolve to the same ISO 3166-1 alpha-2 code on both sides; null means 'cannot be resolved'.",
+    "cases": [
+        {
+            "name": "ID",
+            "prefix": "+62812",
+            "iso": "ID"
+        },
+        {
+            "name": "BG",
+            "prefix": "+35988",
+            "iso": "BG"
+        },
+        {
+            "name": "MY",
+            "prefix": "+60123",
+            "iso": "MY"
+        },
+        {
+            "name": "AZ",
+            "prefix": "+99450",
+            "iso": "AZ"
+        },
+        {
+            "name": "GE",
+            "prefix": "+99559",
+            "iso": "GE"
+        },
+        {
+            "name": "KZ 77",
+            "prefix": "+77086",
+            "iso": "KZ"
+        },
+        {
+            "name": "KZ 76",
+            "prefix": "+76012",
+            "iso": "KZ"
+        },
+        {
+            "name": "TJ",
+            "prefix": "+99290",
+            "iso": "TJ"
+        },
+        {
+            "name": "TH",
+            "prefix": "+66812",
+            "iso": "TH"
+        },
+        {
+            "name": "AM",
+            "prefix": "+37491",
+            "iso": "AM"
+        },
+        {
+            "name": "PH",
+            "prefix": "+63917",
+            "iso": "PH"
+        },
+        {
+            "name": "PE",
+            "prefix": "+51987",
+            "iso": "PE"
+        },
+        {
+            "name": "CO",
+            "prefix": "+57300",
+            "iso": "CO"
+        },
+        {
+            "name": "AR",
+            "prefix": "+54911",
+            "iso": "AR"
+        },
+        {
+            "name": "BR",
+            "prefix": "+55119",
+            "iso": "BR"
+        },
+        {
+            "name": "BD",
+            "prefix": "+88017",
+            "iso": "BD"
+        },
+        {
+            "name": "TR",
+            "prefix": "+90532",
+            "iso": "TR"
+        },
+        {
+            "name": "VN",
+            "prefix": "+84912",
+            "iso": "VN"
+        },
+        {
+            "name": "KG",
+            "prefix": "+99655",
+            "iso": "KG"
+        },
+        {
+            "name": "ZA",
+            "prefix": "+27821",
+            "iso": "ZA"
+        },
+        {
+            "name": "RU 79",
+            "prefix": "+79165",
+            "iso": "RU"
+        },
+        {
+            "name": "RU 74",
+            "prefix": "+74951",
+            "iso": "RU"
+        },
+        {
+            "name": "BY",
+            "prefix": "+37529",
+            "iso": "BY"
+        },
+        {
+            "name": "KH",
+            "prefix": "+85512",
+            "iso": "KH"
+        },
+        {
+            "name": "LA",
+            "prefix": "+85620",
+            "iso": "LA"
+        },
+        {
+            "name": "TZ",
+            "prefix": "+25571",
+            "iso": "TZ"
+        },
+        {
+            "name": "VU",
+            "prefix": "+67855",
+            "iso": "VU"
+        },
+        {
+            "name": "DO 809",
+            "prefix": "+18095",
+            "iso": "DO"
+        },
+        {
+            "name": "DO 829",
+            "prefix": "+18295",
+            "iso": "DO"
+        },
+        {
+            "name": "DO 849",
+            "prefix": "+18495",
+            "iso": "DO"
+        },
+        {
+            "name": "UZ",
+            "prefix": "+99890",
+            "iso": "UZ"
+        },
+        {
+            "name": "MM",
+            "prefix": "+95979",
+            "iso": "MM"
+        },
+        {
+            "name": "TL",
+            "prefix": "+67077",
+            "iso": "TL"
+        },
+        {
+            "name": "IR",
+            "prefix": "+98912",
+            "iso": "IR"
+        },
+        {
+            "name": "US NYC",
+            "prefix": "+12125",
+            "iso": "US"
+        },
+        {
+            "name": "US SF",
+            "prefix": "+14155",
+            "iso": "US"
+        },
+        {
+            "name": "CA Toronto",
+            "prefix": "+14165",
+            "iso": "CA"
+        },
+        {
+            "name": "CA Vancouver",
+            "prefix": "+16045",
+            "iso": "CA"
+        },
+        {
+            "name": "CA BC overlay 257",
+            "prefix": "+12575",
+            "iso": "CA"
+        },
+        {
+            "name": "CA ON reserved 387",
+            "prefix": "+13875",
+            "iso": "CA"
+        },
+        {
+            "name": "CA NS/PEI overlay 851",
+            "prefix": "+18515",
+            "iso": "CA"
+        },
+        {
+            "name": "JM Kingston",
+            "prefix": "+18765",
+            "iso": "JM"
+        },
+        {
+            "name": "PR San Juan",
+            "prefix": "+17875",
+            "iso": "PR"
+        },
+        {
+            "name": "NANP too short 2 digits",
+            "prefix": "+14",
+            "iso": null
+        },
+        {
+            "name": "NANP too short 3 digits",
+            "prefix": "+180",
+            "iso": null
+        },
+        {
+            "name": "NANP invalid NPA 10xx",
+            "prefix": "+10125",
+            "iso": null
+        },
+        {
+            "name": "GB",
+            "prefix": "+44770",
+            "iso": "GB"
+        },
+        {
+            "name": "GG landline",
+            "prefix": "+441481",
+            "iso": "GG"
+        },
+        {
+            "name": "GG mobile",
+            "prefix": "+447781",
+            "iso": "GG"
+        },
+        {
+            "name": "JE landline",
+            "prefix": "+441534",
+            "iso": "JE"
+        },
+        {
+            "name": "JE mobile",
+            "prefix": "+447797",
+            "iso": "JE"
+        },
+        {
+            "name": "IM landline",
+            "prefix": "+441624",
+            "iso": "IM"
+        },
+        {
+            "name": "IM mobile",
+            "prefix": "+447624",
+            "iso": "IM"
+        },
+        {
+            "name": "SH Ascension Island",
+            "prefix": "+24712",
+            "iso": "SH"
+        },
+        {
+            "name": "DE",
+            "prefix": "+49151",
+            "iso": "DE"
+        },
+        {
+            "name": "FR",
+            "prefix": "+33612",
+            "iso": "FR"
+        },
+        {
+            "name": "NG",
+            "prefix": "+23480",
+            "iso": "NG"
+        },
+        {
+            "name": "UA",
+            "prefix": "+38050",
+            "iso": "UA"
+        },
+        {
+            "name": "empty",
+            "prefix": "",
+            "iso": null
+        },
+        {
+            "name": "missing plus",
+            "prefix": "62812",
+            "iso": null
+        },
+        {
+            "name": "non-digit",
+            "prefix": "+62abc",
+            "iso": null
+        },
+        {
+            "name": "too short",
+            "prefix": "+7",
+            "iso": null
+        },
+        {
+            "name": "unassigned",
+            "prefix": "+99912",
+            "iso": null
+        }
+    ]
+}

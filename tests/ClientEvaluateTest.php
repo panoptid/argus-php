@@ -1,0 +1,966 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Panoptid\Argus\Tests;
+
+use Panoptid\Argus\Client;
+use Panoptid\Argus\Config;
+use Panoptid\Argus\Dto\Decision;
+use Panoptid\Argus\Phone\PhoneNormalizerInterface;
+use Panoptid\Argus\Tests\Support\ClientTestCase;
+use Panoptid\Argus\Tests\Support\FakeTransport;
+use Panoptid\Argus\Transport\Response;
+
+final class ClientEvaluateTest extends ClientTestCase
+{
+    private const PHONE_HASH_ID = 'v1:923fb98cfaf77595120b6d2b1fe09e6f1c58c322e5036ff330a9b3cb00fdd895';
+    private const PHONE_HASH_RU = 'v1:85d10cb7d836c7b91f600b33d29312f85423805c8a62fc6ea4548a94ba78a603';
+    private const PHONE_HASH_KZ = 'v1:19384b307ec4ca36fbd7b73c7baf88ddd874ac4522bc3e8f07693b8b61694f6e';
+    private const ACCOUNT_HASH_42 = 'v1:bafb0665de60849fe1c9ecb674eee4eadabb06699e15dca9c6b0d44298ce2534';
+    private const DEVICE_HASH = 'v1:abbdffc03dc5b79c796e787ce1c5732ccb59ac0d40ea60e1ab9b0b03fc695a08';
+    private const JA4 = 't13d1516h2_8daaf6152771_02713d6af862';
+
+    public function testSendsExactlyTheWireFormatOfTheApiContract(): void
+    {
+        $this->transport->queue(FakeTransport::decision());
+
+        $decision = $this->client()->evaluateOtpSend([
+            'phone' => '0812-0000-0123',
+            'phone_country_iso' => 'id',
+            'channel' => 'SMS',
+            'account_id' => 42,
+            'device_id' => ' 3F2504E0-4F89-11D3-9A0C-0305E82C3301 ',
+            'ip' => self::IP,
+            'event_id' => 'otp-0001',
+            'idempotency_key' => 'otp-0001',
+            'occurred_at' => 1800000000,
+            'ja4' => self::JA4,
+            'attestation' => ['status' => 'PASS', 'provider' => 'play_integrity', 'verified_at' => 1799999990],
+        ]);
+
+        self::assertTrue($decision->isAllow());
+        self::assertFalse($decision->isFailOpen());
+
+        $request = $this->transport->last();
+        self::assertSame('POST', $request['method']);
+        self::assertSame('https://api.panoptid.online/v1/evaluate', $request['url']);
+        self::assertSame(
+            [
+                'Authorization' => 'Bearer ' . self::KEY,
+                'Accept' => 'application/json',
+                'Content-Type' => 'application/json',
+                'Idempotency-Key' => 'otp-0001',
+            ],
+            $request['headers']
+        );
+        self::assertSame(300, $request['connectTimeoutMs']);
+        self::assertSame(500, $request['timeoutMs']);
+
+        self::assertSame(
+            [
+                'event_id' => 'otp-0001',
+                'event_type' => 'otp.send',
+                'occurred_at' => '2027-01-15T08:00:00Z',
+                'ip' => self::IP,
+                'entities' => [
+                    'phone_hash' => self::PHONE_HASH_ID,
+                    'account_hash' => self::ACCOUNT_HASH_42,
+                    'device_hash' => self::DEVICE_HASH,
+                ],
+                'attributes' => [
+                    'phone_prefix' => '+62812',
+                    'phone_country_iso' => 'ID',
+                    'channel' => 'sms',
+                ],
+                'signals' => [
+                    'ja4' => self::JA4,
+                    'attestation' => [
+                        'status' => 'pass',
+                        'provider' => 'play_integrity',
+                        'verified_at' => '2027-01-15T07:59:50Z',
+                    ],
+                ],
+            ],
+            $this->transport->lastJson()
+        );
+    }
+
+    public function testLoginAttemptUsesItsOwnEventType(): void
+    {
+        $this->transport->queue(FakeTransport::decision());
+
+        $this->client()->evaluateLoginAttempt(['account_id' => 'User@Example.COM ', 'ip' => self::IP]);
+
+        $body = $this->transport->lastJson();
+        self::assertSame('auth.login_attempt', $body['event_type']);
+        self::assertSame(
+            ['account_hash' => 'v1:24363bf60b9ba37e0bcb2951948937c5c5baf68e9f2a58ab066033c1b377c7b5'],
+            $body['entities']
+        );
+        self::assertArrayNotHasKey('attributes', $body);
+        self::assertArrayNotHasKey('signals', $body);
+        self::assertArrayNotHasKey('Idempotency-Key', $this->transport->last()['headers']);
+    }
+
+    public function testMinimalRequestHasNoEmptyGroupsAndAGeneratedEventId(): void
+    {
+        $this->transport->queue(FakeTransport::decision(), FakeTransport::decision());
+        $client = $this->client();
+        $before = time();
+
+        $client->evaluateOtpSend(['ip' => self::IP]);
+        $first = $this->transport->lastJson();
+        $client->evaluateOtpSend(['ip' => self::IP]);
+        $second = $this->transport->lastJson();
+
+        self::assertSame(['event_id', 'event_type', 'occurred_at', 'ip'], array_keys($first));
+        self::assertMatchesRegularExpression('/\Aevt_[0-9a-f]{24}\z/', $first['event_id']);
+        self::assertNotSame($first['event_id'], $second['event_id']);
+        self::assertMatchesRegularExpression('/\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z/', $first['occurred_at']);
+        self::assertEqualsWithDelta($before, strtotime($first['occurred_at']), 5);
+        // An empty PHP array would be encoded as [] where the API expects an object.
+        self::assertStringNotContainsString('[]', (string) $this->transport->last()['body']);
+    }
+
+    public function testNeverSendsAFieldTheApiDoesNotKnow(): void
+    {
+        $this->transport->always(FakeTransport::decision());
+
+        $this->client()->evaluateOtpSend([
+            'phone' => '+6281200000123',
+            'ip' => self::IP,
+            'channel' => 'whatsapp',
+            'account_id' => 'u-1',
+            'device_id' => 'd-1',
+            'ja4' => self::JA4,
+            'attestation' => ['status' => 'fail', 'provider' => 'app_attest', 'token' => 'x', 'verified_at' => '2026-12-11T10:00:00+07:00'],
+            'user_agent' => 'Mozilla/5.0',
+            'email' => 'user@example.com',
+            'metadata' => ['plan' => 'pro'],
+            'phone_hash' => 'client supplied',
+        ]);
+
+        $body = $this->transport->lastJson();
+        self::assertSame([], array_diff(array_keys($body), ['event_id', 'event_type', 'occurred_at', 'ip', 'entities', 'attributes', 'signals']));
+        self::assertSame([], array_diff(array_keys($body['entities']), ['phone_hash', 'account_hash', 'device_hash']));
+        self::assertSame([], array_diff(array_keys($body['attributes']), ['phone_country_iso', 'phone_prefix', 'channel']));
+        self::assertSame([], array_diff(array_keys($body['signals']), ['ja4', 'attestation']));
+        self::assertSame(['status' => 'fail', 'provider' => 'app_attest', 'verified_at' => '2026-12-11T03:00:00Z'], $body['signals']['attestation']);
+
+        $raw = (string) $this->transport->last()['body'];
+        self::assertStringNotContainsString('6281200000123', $raw, 'the phone number never leaves the server');
+        self::assertStringNotContainsString('u-1', $raw);
+        self::assertStringNotContainsString('user@example.com', $raw);
+        self::assertStringNotContainsString(self::SECRET, $raw);
+    }
+
+    /**
+     * @dataProvider phoneCases
+     *
+     * @param array<string, mixed> $options
+     * @param array<string, mixed> $params
+     * @param array<string, string> $expectedAttributes
+     */
+    public function testPhoneAttributes(array $options, array $params, ?string $expectedHash, array $expectedAttributes): void
+    {
+        $this->transport->queue(FakeTransport::decision());
+
+        $this->client($options)->evaluateOtpSend($params + ['ip' => self::IP]);
+
+        $body = $this->transport->lastJson();
+        self::assertSame($expectedHash, $body['entities']['phone_hash'] ?? null);
+        self::assertSame($expectedAttributes, $body['attributes'] ?? []);
+    }
+
+    /**
+     * @return array<string, array{0: array<string, mixed>, 1: array<string, mixed>, 2: string|null, 3: array<string, string>}>
+     */
+    public static function phoneCases(): array
+    {
+        return [
+            'prefix and derived country without any configured country' => [
+                [],
+                ['phone' => '+6281200000123'],
+                self::PHONE_HASH_ID,
+                ['phone_prefix' => '+62812', 'phone_country_iso' => 'ID'],
+            ],
+            'prefix is sent even when no country can be derived' => [
+                [],
+                ['phone' => '+999123456789'],
+                'v1:' . hash_hmac('sha256', 'phone:+999123456789', self::SECRET),
+                ['phone_prefix' => '+99912'],
+            ],
+            'NANP number too ambiguous for a country still sends the prefix' => [
+                ['phonePrefixDigits' => 2],
+                ['phone' => '+12025550123'],
+                'v1:' . hash_hmac('sha256', 'phone:+12025550123', self::SECRET),
+                ['phone_prefix' => '+12', 'phone_country_iso' => 'US'],
+            ],
+            'explicit country wins over the derived one' => [
+                [],
+                ['phone' => '+6281200000123', 'phone_country_iso' => 'SG'],
+                self::PHONE_HASH_ID,
+                ['phone_prefix' => '+62812', 'phone_country_iso' => 'SG'],
+            ],
+            'explicit country is kept when the phone is unusable' => [
+                [],
+                ['phone' => 'not a phone', 'phone_country_iso' => 'ph'],
+                null,
+                ['phone_country_iso' => 'PH'],
+            ],
+            'malformed explicit country is ignored' => [
+                [],
+                ['phone' => '+6281200000123', 'phone_country_iso' => 'IDN'],
+                self::PHONE_HASH_ID,
+                ['phone_prefix' => '+62812', 'phone_country_iso' => 'ID'],
+            ],
+            'the default country is a parsing hint, never sent by itself' => [
+                ['defaultCountryIso' => 'RU'],
+                ['phone' => '+6281200000123'],
+                self::PHONE_HASH_ID,
+                ['phone_prefix' => '+62812', 'phone_country_iso' => 'ID'],
+            ],
+            'national 8 with RU as default country' => [
+                ['defaultCountryIso' => 'RU'],
+                ['phone' => '8 (900) 000-01-23'],
+                self::PHONE_HASH_RU,
+                ['phone_prefix' => '+79000', 'phone_country_iso' => 'RU'],
+            ],
+            'national 8 with KZ as explicit country' => [
+                [],
+                ['phone' => '8 700 000 01 23', 'phone_country_iso' => 'KZ'],
+                self::PHONE_HASH_KZ,
+                ['phone_prefix' => '+77000', 'phone_country_iso' => 'KZ'],
+            ],
+            'Vietnam without plus is not rewritten to +7 by default' => [
+                [],
+                ['phone' => '84912345678'],
+                'v1:' . hash_hmac('sha256', 'phone:+84912345678', self::SECRET),
+                ['phone_prefix' => '+84912', 'phone_country_iso' => 'VN'],
+            ],
+            'explicit country beats the default country as parsing hint' => [
+                ['defaultCountryIso' => 'RU'],
+                ['phone' => '0912 345 678', 'phone_country_iso' => 'VN'],
+                'v1:' . hash_hmac('sha256', 'phone:+84912345678', self::SECRET),
+                ['phone_prefix' => '+84912', 'phone_country_iso' => 'VN'],
+            ],
+            'configured prefix length' => [
+                ['phonePrefixDigits' => 7],
+                ['phone' => '+6281200000123'],
+                self::PHONE_HASH_ID,
+                ['phone_prefix' => '+6281200', 'phone_country_iso' => 'ID'],
+            ],
+            'prefix length can never exceed seven digits' => [
+                ['phonePrefixDigits' => 11],
+                ['phone' => '+6281200000123'],
+                self::PHONE_HASH_ID,
+                ['phone_prefix' => '+6281200', 'phone_country_iso' => 'ID'],
+            ],
+            'empty phone' => [[], ['phone' => '  '], null, []],
+            'phone of the wrong type' => [[], ['phone' => ['+6281200000123']], null, []],
+        ];
+    }
+
+    public function testKeyVersionIsPartOfEveryHash(): void
+    {
+        $this->transport->queue(FakeTransport::decision());
+
+        $this->client(['hmacKeyVersion' => 'v2'])->evaluateOtpSend(['phone' => '+12025550123', 'account_id' => 'a', 'device_id' => 'd', 'ip' => self::IP]);
+
+        $entities = $this->transport->lastJson()['entities'];
+        self::assertSame('v2:6e21befaae1d54878c9f0d410ec6de31bbadc646f17710148b5a2d4bc51147c8', $entities['phone_hash']);
+        foreach ($entities as $hash) {
+            self::assertMatchesRegularExpression('/\Av2:[0-9a-f]{64}\z/', $hash);
+        }
+    }
+
+    /**
+     * @dataProvider signalCases
+     *
+     * @param array<string, mixed> $params
+     * @param array<string, mixed>|null $expectedSignals
+     */
+    public function testInvalidOptionalSignalsAreDroppedInsteadOfFailingTheRequest(array $params, ?array $expectedSignals, ?string $expectedChannel): void
+    {
+        $this->transport->queue(FakeTransport::decision());
+
+        $decision = $this->client()->evaluateOtpSend($params + ['ip' => self::IP]);
+
+        self::assertFalse($decision->isFailOpen());
+        $body = $this->transport->lastJson();
+        self::assertSame($expectedSignals, $body['signals'] ?? null);
+        self::assertSame($expectedChannel, $body['attributes']['channel'] ?? null);
+    }
+
+    /**
+     * @return array<string, array{0: array<string, mixed>, 1: array<string, mixed>|null, 2: string|null}>
+     */
+    public static function signalCases(): array
+    {
+        return [
+            'malformed ja4' => [['ja4' => 'not-a-fingerprint'], null, null],
+            'ja4 with a trailing newline' => [['ja4' => self::JA4 . "\nX"], null, null],
+            'upper-case ja4 is not rewritten' => [['ja4' => strtoupper(self::JA4)], null, null],
+            'ja4 of the wrong type' => [['ja4' => 123], null, null],
+            'padded ja4 is trimmed' => [['ja4' => ' ' . self::JA4 . ' '], ['ja4' => self::JA4], null],
+            'QUIC ja4' => [['ja4' => 'q13d0310h3_55b375c5d22e_cd85d2d88918'], ['ja4' => 'q13d0310h3_55b375c5d22e_cd85d2d88918'], null],
+            'unknown attestation status drops the attestation' => [
+                ['attestation' => ['status' => 'verified', 'provider' => 'play_integrity']],
+                null,
+                null,
+            ],
+            'attestation status of the wrong type' => [['attestation' => ['status' => true]], null, null],
+            'attestation that is not an array' => [['attestation' => 'pass'], null, null],
+            'unknown provider drops only the provider' => [
+                ['attestation' => ['status' => 'pass', 'provider' => 'safetynet']],
+                ['attestation' => ['status' => 'pass']],
+                null,
+            ],
+            'missing status means none' => [
+                ['attestation' => ['provider' => 'Firebase_App_Check']],
+                ['attestation' => ['status' => 'none', 'provider' => 'firebase_app_check']],
+                null,
+            ],
+            'unparsable verified_at is dropped' => [
+                ['attestation' => ['status' => 'pass', 'provider' => 'custom', 'verified_at' => 'yesterday']],
+                ['attestation' => ['status' => 'pass', 'provider' => 'custom']],
+                null,
+            ],
+            'verified_at as DateTime' => [
+                ['attestation' => ['status' => 'pass', 'verified_at' => new \DateTimeImmutable('2026-12-11T10:00:00+07:00')]],
+                ['attestation' => ['status' => 'pass', 'verified_at' => '2026-12-11T03:00:00Z']],
+                null,
+            ],
+            'verified_at as RFC 3339 with fraction' => [
+                ['attestation' => ['status' => 'fail', 'verified_at' => '2026-12-11T03:00:00.123456Z']],
+                ['attestation' => ['status' => 'fail', 'verified_at' => '2026-12-11T03:00:00Z']],
+                null,
+            ],
+            'valid ja4 survives an invalid attestation' => [
+                ['ja4' => self::JA4, 'attestation' => ['status' => 'maybe']],
+                ['ja4' => self::JA4],
+                null,
+            ],
+            'unknown channel is dropped' => [['channel' => 'telegram'], null, null],
+            'channel of the wrong type is dropped' => [['channel' => 5], null, null],
+            'channel is lower-cased' => [['channel' => ' WhatsApp '], null, 'whatsapp'],
+        ];
+    }
+
+    /**
+     * @dataProvider idempotencyKeys
+     */
+    public function testIdempotencyKeyIsAlwaysSafeForAHeader(string $prefix, string $key, ?string $expected): void
+    {
+        $this->transport->queue(FakeTransport::decision());
+
+        $this->client(['idempotencyKeyPrefix' => $prefix])->evaluateOtpSend(['ip' => self::IP, 'idempotency_key' => $key]);
+
+        $header = $this->transport->last()['headers']['Idempotency-Key'] ?? null;
+        self::assertSame($expected, $header);
+        if ($header !== null) {
+            self::assertLessThanOrEqual(128, strlen($header));
+            self::assertMatchesRegularExpression('/\A[\x21-\x7E][\x20-\x7E]*\z/', $header);
+        }
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string, 2: string|null}>
+     */
+    public static function idempotencyKeys(): array
+    {
+        $long = str_repeat('k', 129);
+        $injection = "otp-1\r\nX-Injected: 1";
+
+        return [
+            'plain key' => ['', 'otp-0001', 'otp-0001'],
+            'key is trimmed' => ['', '  otp-0001 ', 'otp-0001'],
+            'prefix is prepended' => ['tenant-a:', 'otp-0001', 'tenant-a:otp-0001'],
+            'exactly 128 bytes' => ['', str_repeat('k', 128), str_repeat('k', 128)],
+            'longer than 128 bytes' => ['', $long, hash('sha256', $long)],
+            'prefix pushes it over 128 bytes' => ['tenant-a:', str_repeat('k', 120), 'tenant-a:' . hash('sha256', 'tenant-a:' . str_repeat('k', 120))],
+            'CR LF injection' => ['', $injection, hash('sha256', $injection)],
+            'CR LF injection with prefix' => ['p.', $injection, 'p.' . hash('sha256', 'p.' . $injection)],
+            'non-ASCII' => ['', "\u{0437}\u{0430}\u{043A}\u{0430}\u{0437}-1", hash('sha256', "\u{0437}\u{0430}\u{043A}\u{0430}\u{0437}-1")],
+            'control character' => ['', "otp\x00-1", hash('sha256', "otp\x00-1")],
+            'empty key sends no header' => ['tenant-a:', '   ', null],
+        ];
+    }
+
+    public function testSanitizedIdempotencyKeyIsStable(): void
+    {
+        $this->transport->always(FakeTransport::decision());
+        $client = $this->client();
+        $key = str_repeat('order-', 40);
+
+        $client->evaluateOtpSend(['ip' => self::IP, 'idempotency_key' => $key]);
+        $first = $this->transport->last()['headers']['Idempotency-Key'];
+        $client->evaluateOtpSend(['ip' => self::IP, 'idempotency_key' => $key]);
+
+        self::assertSame($first, $this->transport->last()['headers']['Idempotency-Key']);
+    }
+
+    /**
+     * @dataProvider eventIds
+     *
+     * @param mixed $eventId
+     */
+    public function testEventIdIsAlwaysAcceptableToTheApi($eventId, string $expected): void
+    {
+        $this->transport->queue(FakeTransport::decision());
+
+        $this->client()->evaluateOtpSend(['ip' => self::IP, 'event_id' => $eventId]);
+
+        self::assertSame($expected, $this->transport->lastJson()['event_id']);
+    }
+
+    /**
+     * @return array<string, array{0: mixed, 1: string}>
+     */
+    public static function eventIds(): array
+    {
+        $long = str_repeat('e', 129);
+
+        return [
+            'plain' => ['otp-0001', 'otp-0001'],
+            'integer' => [1234, '1234'],
+            'trimmed' => [' otp-0001 ', 'otp-0001'],
+            'UTF-8 is allowed' => ["\u{0437}\u{0430}\u{043A}\u{0430}\u{0437}-1", "\u{0437}\u{0430}\u{043A}\u{0430}\u{0437}-1"],
+            'exactly 128 bytes' => [str_repeat('e', 128), str_repeat('e', 128)],
+            'too long' => [$long, hash('sha256', $long)],
+            'line break' => ["otp\r\n1", hash('sha256', "otp\r\n1")],
+            'invalid UTF-8' => ["otp-\xC3\x28", hash('sha256', "otp-\xC3\x28")],
+        ];
+    }
+
+    public function testParsesTheDecision(): void
+    {
+        $this->transport->queue(FakeTransport::decision([
+            'decision' => 'challenge',
+            'reasons' => ['velocity_phone_1h'],
+            'degraded' => true,
+            'degraded_components' => ['redis'],
+        ]));
+
+        $decision = $this->client()->evaluateOtpSend(['ip' => self::IP]);
+
+        self::assertSame('challenge', $decision->getDecision());
+        self::assertTrue($decision->isChallenge());
+        self::assertFalse($decision->isAllow());
+        self::assertFalse($decision->isBlock());
+        self::assertSame(FakeTransport::DECISION_ID, $decision->getDecisionId());
+        self::assertSame('2026-12-11.1', $decision->getRulesetVersion());
+        self::assertSame('challenge', $decision->getShadowDecision());
+        self::assertSame(
+            [['rule_id' => 'otp_prefix_conversion_drop', 'action' => 'challenge', 'reason_code' => 'low_prefix_verify_rate']],
+            $decision->getMatchedRules()
+        );
+        self::assertSame(['velocity_phone_1h'], $decision->getReasons());
+        self::assertTrue($decision->isDegraded());
+        self::assertSame(['redis'], $decision->getDegradedComponents());
+        self::assertSame(['attestation_absent'], $decision->getDegradedSignals());
+        self::assertSame(['ip_country_iso' => 'ID', 'asn' => 64496, 'net_type' => 'mobile', 'is_tor' => false], $decision->getEnrichment());
+        self::assertFalse($decision->isFailOpen());
+        self::assertNull($decision->getFailOpenReason());
+        self::assertSame('challenge', ($decision->getRaw() ?? [])['decision']);
+
+        $array = $decision->toArray();
+        self::assertSame(
+            ['decision', 'decision_id', 'shadow_decision', 'reasons', 'degraded', 'fail_open', 'raw', 'ruleset_version'],
+            array_keys($array)
+        );
+        self::assertSame('2026-12-11.1', $array['ruleset_version']);
+    }
+
+    public function testBlockDecision(): void
+    {
+        $this->transport->queue(FakeTransport::decision(['decision' => 'block']));
+
+        self::assertTrue($this->client()->evaluateOtpSend(['ip' => self::IP])->isBlock());
+    }
+
+    public function testUnknownDecisionValuesBecomeAllow(): void
+    {
+        $this->transport->queue(FakeTransport::decision([
+            'decision' => 'quarantine',
+            'decision_id' => 'not-a-uuid',
+            'ruleset_version' => 7,
+            'shadow' => 'broken',
+            'reasons' => 'broken',
+        ]));
+
+        $decision = $this->client()->evaluateOtpSend(['ip' => self::IP]);
+
+        self::assertTrue($decision->isAllow());
+        self::assertFalse($decision->isFailOpen());
+        self::assertNull($decision->getDecisionId());
+        self::assertNull($decision->getRulesetVersion());
+        self::assertSame('allow', $decision->getShadowDecision());
+        self::assertSame([], $decision->getReasons());
+    }
+
+    /**
+     * @dataProvider failOpenResponses
+     *
+     * @param Response|\Throwable $response
+     */
+    public function testFailsOpenOnAnyBadAnswer($response, string $expectedReason, string $expectedLevel, string $expectedLog): void
+    {
+        $this->transport->queue($response);
+
+        $decision = $this->client()->evaluateOtpSend(['phone' => '+6281200000123', 'ip' => self::IP]);
+
+        self::assertTrue($decision->isAllow());
+        self::assertTrue($decision->isFailOpen());
+        self::assertTrue($decision->isDegraded());
+        self::assertNull($decision->getDecisionId());
+        self::assertNull($decision->getRulesetVersion());
+        self::assertSame($expectedReason, $decision->getFailOpenReason());
+        self::assertSame(
+            ['decision' => 'allow', 'decision_id' => null, 'shadow_decision' => 'allow', 'reasons' => [], 'degraded' => true, 'fail_open' => true, 'raw' => null, 'ruleset_version' => null],
+            $decision->toArray()
+        );
+
+        $messages = $this->logger->messages($expectedLevel);
+        self::assertNotSame([], $messages, 'expected a "' . $expectedLevel . '" record');
+        self::assertStringContainsString($expectedLog, $messages[0]);
+        $this->assertLogsAreClean(['6281200000123']);
+    }
+
+    /**
+     * @return array<string, array{0: Response|\Throwable, 1: string, 2: string, 3: string}>
+     */
+    public static function failOpenResponses(): array
+    {
+        return [
+            'timeout' => [
+                Response::transportError('curl error 28: Operation timed out after 500 milliseconds'),
+                'transport_error',
+                'warning',
+                'Argus /v1/evaluate fail-open: type=otp.send http=0 err=curl error 28',
+            ],
+            'transport throws an exception' => [
+                new \RuntimeException('socket closed, request was {"phone":"+6281200000123"}'),
+                'transport_error',
+                'warning',
+                'Argus /v1/evaluate fail-open: type=otp.send http=0 err=transport exception: RuntimeException',
+            ],
+            'transport throws an error' => [
+                new \TypeError('boom'),
+                'transport_error',
+                'warning',
+                'http=0 err=transport exception: TypeError',
+            ],
+            'HTTP 500' => [
+                FakeTransport::problem(500, 'Internal Server Error'),
+                'http_500',
+                'warning',
+                'Argus /v1/evaluate fail-open: type=otp.send http=500 err=Internal Server Error',
+            ],
+            'HTTP 503 with an HTML body' => [
+                new Response(503, ['Content-Type' => 'text/html'], '<html>upstream +6281200000123 unavailable</html>'),
+                'http_503',
+                'warning',
+                'Argus /v1/evaluate fail-open: type=otp.send http=503 err=',
+            ],
+            'redirect is never followed' => [
+                new Response(302, ['Location' => 'https://elsewhere.example.com/']),
+                'http_302',
+                'warning',
+                'http=302',
+            ],
+            '200 that is not JSON' => [
+                new Response(200, [], 'OK'),
+                'invalid_response',
+                'warning',
+                'Argus /v1/evaluate fail-open: type=otp.send http=200 err=response is not a decision',
+            ],
+            '200 without a decision' => [
+                new Response(200, [], '{"status":"ok"}'),
+                'invalid_response',
+                'warning',
+                'response is not a decision',
+            ],
+            'HTTP 422' => [
+                FakeTransport::problem(422, 'Validation failed', [['field' => 'attributes.phone_prefix', 'code' => 'pii_rejected', 'message' => 'prefix +6281200000123 is too long']]),
+                'http_422',
+                'error',
+                'Argus /v1/evaluate fail-open: type=otp.send http=422 err=Validation failed [attributes.phone_prefix:pii_rejected]',
+            ],
+            'HTTP 409' => [
+                FakeTransport::problem(409, 'Idempotency key reused with a different payload'),
+                'http_409',
+                'error',
+                'http=409 err=Idempotency key reused',
+            ],
+            'HTTP 401' => [
+                FakeTransport::problem(401, 'Unauthorized'),
+                'http_401',
+                'error',
+                'check baseUrl and apiKey',
+            ],
+            'HTTP 429' => [
+                FakeTransport::problem(429, 'Too Many Requests', [], ['Retry-After' => '1']),
+                'rate_limited',
+                'warning',
+                'Argus /v1/evaluate fail-open: type=otp.send http=429 err=Too Many Requests',
+            ],
+        ];
+    }
+
+    public function testClockSkewGetsAnActionableLogRecord(): void
+    {
+        $this->transport->queue(FakeTransport::problem(422, 'Validation failed', [['field' => 'occurred_at', 'code' => 'out_of_range', 'message' => 'x']]));
+
+        $decision = $this->client()->evaluateOtpSend(['ip' => self::IP]);
+
+        self::assertSame('http_422', $decision->getFailOpenReason());
+        $errors = $this->logger->messages('error');
+        self::assertCount(1, $errors);
+        self::assertStringContainsString('[occurred_at:out_of_range]', $errors[0]);
+        self::assertStringContainsString('clock of this host', $errors[0]);
+        self::assertStringContainsString('argus-doctor', $errors[0]);
+    }
+
+    /**
+     * @dataProvider invalidIps
+     *
+     * @param mixed $ip
+     */
+    public function testSkipsTheRequestWithoutAValidIp($ip): void
+    {
+        $decision = $this->client()->evaluateOtpSend(['phone' => '+6281200000123', 'ip' => $ip]);
+
+        self::assertTrue($decision->isFailOpen());
+        self::assertSame(Decision::REASON_INVALID_IP, $decision->getFailOpenReason());
+        self::assertSame(0, $this->transport->count());
+        self::assertSame(['Argus /v1/evaluate skipped: invalid or missing client IP'], $this->logger->messages('warning'));
+    }
+
+    /**
+     * @return array<string, array{0: mixed}>
+     */
+    public static function invalidIps(): array
+    {
+        return [
+            'missing' => [null],
+            'empty' => [''],
+            'host name' => ['example.com'],
+            'with port' => ['203.0.113.7:443'],
+            'CIDR' => ['203.0.113.0/24'],
+            'forwarded list' => ['203.0.113.7, 198.51.100.2'],
+            'bracketed IPv6' => ['[2001:db8::1]'],
+            'array' => [['203.0.113.7']],
+        ];
+    }
+
+    public function testAcceptsIpv6AndTrimsTheAddress(): void
+    {
+        $this->transport->always(FakeTransport::decision());
+        $client = $this->client();
+
+        $client->evaluateOtpSend(['ip' => ' 2001:db8::1 ']);
+        self::assertSame('2001:db8::1', $this->transport->lastJson()['ip']);
+
+        $client->evaluateOtpSend(['ip' => '::ffff:203.0.113.7']);
+        self::assertSame('::ffff:203.0.113.7', $this->transport->lastJson()['ip']);
+    }
+
+    public function testIpResolverSuppliesTheAddressWhenNoneIsPassed(): void
+    {
+        $this->transport->always(FakeTransport::decision());
+        $client = $this->client();
+        $client->setIpResolver(static function (): string {
+            return '198.51.100.23';
+        });
+
+        $client->evaluateOtpSend([]);
+        self::assertSame('198.51.100.23', $this->transport->lastJson()['ip']);
+
+        $client->evaluateOtpSend(['ip' => self::IP]);
+        self::assertSame(self::IP, $this->transport->lastJson()['ip'], 'an explicit address wins');
+
+        $client->setIpResolver(static function (): string {
+            throw new \RuntimeException('no request');
+        });
+        self::assertSame(Decision::REASON_INVALID_IP, $client->evaluateOtpSend([])->getFailOpenReason());
+
+        $client->setIpResolver(null);
+        self::assertSame(Decision::REASON_INVALID_IP, $client->evaluateOtpSend([])->getFailOpenReason());
+    }
+
+    public function testRejectsAnUnsupportedEventTypeLocally(): void
+    {
+        $decision = $this->client()->evaluate('otp.verify', ['ip' => self::IP]);
+
+        self::assertSame(Decision::REASON_INVALID_EVENT_TYPE, $decision->getFailOpenReason());
+        self::assertSame(0, $this->transport->count());
+    }
+
+    public function testDisabledClientNeverTouchesTheNetwork(): void
+    {
+        $client = new Client(Config::disabled(), $this->transport, $this->store, $this->logger);
+
+        $decision = $client->evaluateOtpSend(['phone' => '+6281200000123', 'ip' => self::IP]);
+
+        self::assertTrue($decision->isAllow());
+        self::assertTrue($decision->isFailOpen());
+        self::assertSame(Decision::REASON_DISABLED, $decision->getFailOpenReason());
+        self::assertSame(0, $this->transport->count());
+        self::assertSame([], $this->logger->records);
+        self::assertNull($client->getHasher());
+    }
+
+    public function testConfiguredTimeoutsReachTheTransport(): void
+    {
+        $this->transport->always(FakeTransport::decision());
+
+        $this->client(['connectTimeoutMs' => 700, 'timeoutMs' => 1000])->evaluateOtpSend(['ip' => self::IP]);
+        self::assertSame([700, 1000], [$this->transport->last()['connectTimeoutMs'], $this->transport->last()['timeoutMs']]);
+
+        $this->client(['connectTimeoutMs' => 0, 'timeoutMs' => 0])->evaluateOtpSend(['ip' => self::IP]);
+        self::assertSame([20, 20], [$this->transport->last()['connectTimeoutMs'], $this->transport->last()['timeoutMs']], 'zero would mean "no timeout" to cURL');
+
+        $this->client(['connectTimeoutMs' => 900, 'timeoutMs' => 400])->evaluateOtpSend(['ip' => self::IP]);
+        self::assertSame([400, 400], [$this->transport->last()['connectTimeoutMs'], $this->transport->last()['timeoutMs']]);
+    }
+
+    public function testBaseUrlWithAPathPrefix(): void
+    {
+        $this->transport->always(FakeTransport::decision());
+
+        $this->client(['baseUrl' => 'https://gateway.example.com/argus/'])->evaluateOtpSend(['ip' => self::IP]);
+
+        self::assertSame('https://gateway.example.com/argus/v1/evaluate', $this->transport->last()['url']);
+    }
+
+    public function testBreakerOpensAfterConsecutiveFailuresAndSkipsTheNetwork(): void
+    {
+        $this->transport->always(Response::transportError('curl error 7: connection refused'));
+        $client = $this->client(['breakerFailureThreshold' => 3, 'breakerOpenSeconds' => 30]);
+
+        for ($i = 0; $i < 3; $i++) {
+            self::assertSame('transport_error', $client->evaluateOtpSend(['ip' => self::IP])->getFailOpenReason());
+        }
+        self::assertSame(3, $this->transport->count());
+        self::assertTrue($client->getCircuitBreaker()->isOpen());
+
+        $decision = $client->evaluateLoginAttempt(['ip' => self::IP]);
+        self::assertSame(Decision::REASON_BREAKER_OPEN, $decision->getFailOpenReason());
+        self::assertTrue($decision->isAllow());
+        self::assertSame(3, $this->transport->count(), 'no request while the breaker is open');
+        self::assertStringContainsString('circuit breaker opened for 30 s', implode("\n", $this->logger->messages('warning')));
+    }
+
+    public function testASuccessBetweenFailuresKeepsTheBreakerClosed(): void
+    {
+        $failure = FakeTransport::problem(503, 'Service Unavailable');
+        $this->transport->queue($failure, $failure, FakeTransport::decision(), $failure, $failure);
+        $client = $this->client(['breakerFailureThreshold' => 3]);
+
+        for ($i = 0; $i < 5; $i++) {
+            $client->evaluateOtpSend(['ip' => self::IP]);
+        }
+
+        self::assertFalse($client->getCircuitBreaker()->isOpen());
+        self::assertSame(5, $this->transport->count());
+    }
+
+    public function testValidationErrorsDoNotOpenTheBreaker(): void
+    {
+        $this->transport->always(FakeTransport::problem(422, 'Validation failed'));
+        $client = $this->client(['breakerFailureThreshold' => 2]);
+
+        for ($i = 0; $i < 6; $i++) {
+            $client->evaluateOtpSend(['ip' => self::IP]);
+        }
+
+        self::assertFalse($client->getCircuitBreaker()->isOpen());
+        self::assertSame(6, $this->transport->count());
+    }
+
+    /**
+     * @dataProvider misconfigurationStatuses
+     */
+    public function testConfigurationErrorOpensTheBreakerAtOnceAndIsLoud(int $status): void
+    {
+        $this->transport->always(FakeTransport::problem($status, 'Rejected'));
+        $client = $this->client(['breakerMisconfigOpenSeconds' => 120]);
+
+        $first = $client->evaluateOtpSend(['ip' => self::IP]);
+        $second = $client->evaluateOtpSend(['ip' => self::IP]);
+
+        self::assertSame('http_' . $status, $first->getFailOpenReason());
+        self::assertSame(Decision::REASON_BREAKER_OPEN, $second->getFailOpenReason());
+        self::assertSame(1, $this->transport->count(), 'a rejected key is not retried on every request');
+        self::assertEqualsWithDelta(120, $client->getCircuitBreaker()->getRemainingOpenSeconds(), 1);
+
+        $errors = $this->logger->messages('error');
+        self::assertCount(1, $errors);
+        self::assertStringContainsString('http=' . $status, $errors[0]);
+        self::assertStringContainsString('Argus rejected the request with HTTP ' . $status . ': check baseUrl and apiKey', $errors[0]);
+        self::assertStringContainsString('next attempt in 120 s', $errors[0]);
+        $this->assertLogsAreClean();
+    }
+
+    /**
+     * @return array<string, array{0: int}>
+     */
+    public static function misconfigurationStatuses(): array
+    {
+        return ['unauthorized' => [401], 'forbidden' => [403], 'wrong base URL' => [404]];
+    }
+
+    /**
+     * @dataProvider retryAfterValues
+     */
+    public function testRateLimitRespectsRetryAfter(?string $retryAfter, int $expectedSeconds): void
+    {
+        $headers = $retryAfter === null ? [] : ['Retry-After' => $retryAfter];
+        $this->transport->always(FakeTransport::problem(429, 'Too Many Requests', [], $headers));
+        $client = $this->client();
+
+        $first = $client->evaluateOtpSend(['ip' => self::IP]);
+        $second = $client->evaluateOtpSend(['ip' => self::IP]);
+
+        self::assertSame(Decision::REASON_RATE_LIMITED, $first->getFailOpenReason());
+        self::assertSame(Decision::REASON_BREAKER_OPEN, $second->getFailOpenReason());
+        self::assertSame(1, $this->transport->count());
+        self::assertEqualsWithDelta($expectedSeconds, $client->getCircuitBreaker()->getRemainingOpenSeconds(), 1);
+    }
+
+    /**
+     * @return array<string, array{0: string|null, 1: int}>
+     */
+    public static function retryAfterValues(): array
+    {
+        return [
+            'seconds' => ['7', 7],
+            'missing header' => [null, 1],
+            'zero' => ['0', 1],
+            'garbage' => ['soon', 1],
+            'negative' => ['-5', 1],
+            'capped' => ['86400', 300],
+            'HTTP date' => [gmdate('D, d M Y H:i:s \G\M\T', time() + 30), 30],
+        ];
+    }
+
+    public function testNeverThrowsWhateverHappensInside(): void
+    {
+        $this->transport->always(FakeTransport::decision());
+        $exploding = new class {
+            public function __toString(): string
+            {
+                throw new \LogicException('cannot stringify, phone +6281200000123');
+            }
+        };
+
+        $decision = $this->client()->evaluateOtpSend(['phone' => $exploding, 'ip' => self::IP]);
+
+        self::assertTrue($decision->isAllow());
+        self::assertTrue($decision->isFailOpen());
+        self::assertSame(Decision::REASON_EXCEPTION, $decision->getFailOpenReason());
+        $errors = $this->logger->messages('error');
+        self::assertCount(1, $errors);
+        self::assertStringContainsString('Argus /v1/evaluate fail-open: http=0 err=unexpected LogicException at ', $errors[0]);
+        $this->assertLogsAreClean(['6281200000123', 'cannot stringify']);
+    }
+
+    public function testAThrowingLoggerCannotBreakTheCall(): void
+    {
+        $this->transport->queue(Response::transportError('down'), FakeTransport::decision(['decision' => 'block']));
+        $client = new Client(
+            new Config(self::KEY, self::SECRET),
+            $this->transport,
+            $this->store,
+            static function (): void {
+                throw new \RuntimeException('log disk is full');
+            }
+        );
+
+        self::assertTrue($client->evaluateOtpSend(['ip' => self::IP])->isFailOpen());
+        self::assertTrue($client->evaluateOtpSend(['ip' => self::IP])->isBlock());
+    }
+
+    public function testAThrowingPhoneNormalizerOnlyCostsThePhoneSignals(): void
+    {
+        $this->transport->queue(FakeTransport::decision());
+        $normalizer = new class implements PhoneNormalizerInterface {
+            public function normalize(string $raw, ?string $defaultCountryIso = null): ?string
+            {
+                throw new \RuntimeException('metadata missing');
+            }
+        };
+        $client = new Client(new Config(self::KEY, self::SECRET), $this->transport, $this->store, $this->logger, $normalizer);
+
+        $decision = $client->evaluateOtpSend(['phone' => '+6281200000123', 'account_id' => 'u-1', 'ip' => self::IP]);
+
+        self::assertFalse($decision->isFailOpen());
+        $body = $this->transport->lastJson();
+        self::assertSame(['account_hash'], array_keys($body['entities']));
+        self::assertArrayNotHasKey('attributes', $body);
+    }
+
+    public function testACustomNormalizerMustReturnStrictE164(): void
+    {
+        $this->transport->always(FakeTransport::decision());
+        $normalizer = new class implements PhoneNormalizerInterface {
+            public ?string $result = null;
+
+            /**
+             * @var list<string|null>
+             */
+            public array $hints = [];
+
+            public function normalize(string $raw, ?string $defaultCountryIso = null): ?string
+            {
+                $this->hints[] = $defaultCountryIso;
+
+                return $this->result;
+            }
+        };
+        $client = new Client(
+            new Config(self::KEY, self::SECRET, ['defaultCountryIso' => 'TH']),
+            $this->transport,
+            $this->store,
+            $this->logger,
+            $normalizer
+        );
+
+        $normalizer->result = '0812 000 0123';
+        $client->evaluateOtpSend(['phone' => 'x', 'ip' => self::IP]);
+        self::assertArrayNotHasKey('entities', $this->transport->lastJson());
+
+        $normalizer->result = '+6281200000123';
+        $client->evaluateOtpSend(['phone' => 'x', 'phone_country_iso' => 'ID', 'ip' => self::IP]);
+        self::assertSame(self::PHONE_HASH_ID, $this->transport->lastJson()['entities']['phone_hash']);
+        self::assertSame(['TH', 'ID'], $normalizer->hints);
+        self::assertSame('+6281200000123', $client->normalizePhone('anything'));
+    }
+
+    public function testNormalizePhoneUsesTheConfiguredDefaultCountry(): void
+    {
+        self::assertSame('+6281200000123', $this->client(['defaultCountryIso' => 'ID'])->normalizePhone('0812-0000-0123'));
+        self::assertNull($this->client()->normalizePhone('0812-0000-0123'));
+        self::assertSame('+79000000123', $this->client()->normalizePhone('89000000123', 'RU'));
+    }
+
+    public function testDebugOutputContainsNoSecrets(): void
+    {
+        $client = $this->client();
+
+        ob_start();
+        var_dump($client);
+        $dump = (string) ob_get_clean();
+
+        self::assertStringNotContainsString(self::KEY, $dump);
+        self::assertStringNotContainsString(self::SECRET, $dump);
+        self::assertStringContainsString(Client::VERSION, $dump);
+    }
+
+    public function testVersionIsSemantic(): void
+    {
+        self::assertMatchesRegularExpression('/\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z/', Client::VERSION);
+    }
+}

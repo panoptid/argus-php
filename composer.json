@@ -1,0 +1,99 @@
+{
+    "name": "panoptid/argus-php",
+    "description": "Official PHP SDK for PanoptID Argus - privacy-first antifraud for OTP and login flows. Framework-agnostic core with first-class Yii2 and Yii3 adapters.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": [
+        "argus",
+        "panoptid",
+        "antifraud",
+        "fraud-prevention",
+        "otp",
+        "sms-pumping",
+        "login-protection",
+        "ip-intelligence",
+        "yii2",
+        "yii3",
+        "sdk"
+    ],
+    "homepage": "https://github.com/panoptid/argus-php",
+    "support": {
+        "issues": "https://github.com/panoptid/argus-php/issues",
+        "source": "https://github.com/panoptid/argus-php",
+        "security": "https://github.com/panoptid/argus-php/security/policy"
+    },
+    "require": {
+        "php": "^7.4 || ^8.0",
+        "ext-curl": "*",
+        "ext-json": "*"
+    },
+    "require-dev": {
+        "phpstan/phpstan": "^2.1",
+        "phpunit/phpunit": "^9.6",
+        "psr/container": "^1.1 || ^2.0",
+        "psr/log": "^1.1 || ^2.0 || ^3.0",
+        "psr/simple-cache": "^1.0 || ^2.0 || ^3.0",
+        "yiisoft/yii2": "^2.0.45"
+    },
+    "conflict": {
+        "yiisoft/yii2": "<2.0.14"
+    },
+    "suggest": {
+        "ext-apcu": "Shares circuit breaker state between PHP-FPM requests when no framework cache is available",
+        "giggsey/libphonenumber-for-php": "Full-accuracy phone parsing through a custom PhoneNormalizerInterface implementation",
+        "psr/log": "Send SDK diagnostics to any PSR-3 logger",
+        "psr/simple-cache": "Share circuit breaker state through any PSR-16 cache",
+        "yiisoft/config": "Yii3: auto-discovery of the bundled params and DI definitions",
+        "yiisoft/yii2": "Yii2: drop-in application component Panoptid\\Argus\\Yii2\\ArgusClient"
+    },
+    "autoload": {
+        "psr-4": {
+            "Panoptid\\Argus\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Panoptid\\Argus\\Tests\\": "tests/"
+        }
+    },
+    "bin": [
+        "bin/argus-doctor"
+    ],
+    "repositories": [
+        {
+            "type": "composer",
+            "url": "https://asset-packagist.org"
+        }
+    ],
+    "config": {
+        "allow-plugins": {
+            "yiisoft/yii2-composer": false
+        },
+        "sort-packages": true
+    },
+    "extra": {
+        "config-plugin-options": {
+            "source-directory": "config"
+        },
+        "config-plugin": {
+            "params": "params.php",
+            "di": "di.php"
+        }
+    },
+    "scripts": {
+        "lint": "find src tests config tools bin -type f \\( -name '*.php' -o -name 'argus-doctor' \\) -print0 | xargs -0 -n1 php -l",
+        "test": "phpunit",
+        "analyse": "phpstan analyse --no-progress",
+        "check": [
+            "@lint",
+            "@test",
+            "@analyse"
+        ]
+    },
+    "scripts-descriptions": {
+        "lint": "Syntax-check every PHP file with the current PHP binary",
+        "test": "Run the PHPUnit test suite",
+        "analyse": "Run PHPStan (level 8, PHP 7.4 target)",
+        "check": "Lint, test and analyse"
+    }
+}

@@ -1,0 +1,477 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Panoptid\Argus\Tests;
+
+use Panoptid\Argus\Client;
+use Panoptid\Argus\Crypto\EntityHasher;
+use Panoptid\Argus\Doctor\Doctor;
+use Panoptid\Argus\Tests\Support\FakeTransport;
+use Panoptid\Argus\Tests\Support\LoopbackServer;
+use Panoptid\Argus\Tests\Support\TestCase;
+use Panoptid\Argus\Transport\Response;
+
+final class DoctorTest extends TestCase
+{
+    private const KEY = 'arg_test_0123456789abcdef';
+    private const SECRET = 'a-long-enough-hmac-secret-0123456789abcdef';
+    private const NOW = 1800000000;
+
+    /**
+     * @var list<FakeTransport>
+     */
+    private array $transports = [];
+
+    /**
+     * @var list<int>
+     */
+    private array $sleeps = [];
+
+    /**
+     * @param list<Response|\Throwable> $responses One per cold request; the last one repeats.
+     */
+    private function doctor(array $responses): Doctor
+    {
+        $this->transports = [];
+        $this->sleeps = [];
+
+        return new Doctor(
+            function () use (&$responses): FakeTransport {
+                $response = count($responses) > 1 ? array_shift($responses) : $responses[0];
+                $transport = (new FakeTransport())->queue($response);
+                $this->transports[] = $transport;
+
+                return $transport;
+            },
+            static function (): int {
+                return self::NOW;
+            },
+            function (int $milliseconds): void {
+                $this->sleeps[] = $milliseconds;
+            }
+        );
+    }
+
+    /**
+     * @param array<string, float> $timings
+     */
+    private static function response(int $status, int $serverTime = self::NOW, array $timings = []): Response
+    {
+        $timings += ['namelookup_ms' => 2.0, 'connect_ms' => 42.0, 'appconnect_ms' => 120.0, 'starttransfer_ms' => 170.0, 'total_ms' => 171.0];
+
+        return new Response(
+            $status,
+            ['Date' => gmdate('D, d M Y H:i:s \G\M\T', $serverTime), 'Content-Type' => 'application/json'],
+            $status === 200 ? '{"ip":"8.8.8.8","degraded_signals":[]}' : '{"title":"Problem"}',
+            '',
+            $timings
+        );
+    }
+
+    /**
+     * @param array{checks: list<array{id: string, status: string, message: string}>} $report
+     *
+     * @return array{id: string, status: string, message: string}
+     */
+    private static function check(array $report, string $id): array
+    {
+        foreach ($report['checks'] as $check) {
+            if ($check['id'] === $id) {
+                return $check;
+            }
+        }
+        self::fail('The report has no "' . $id . '" check.');
+    }
+
+    public function testHealthyHost(): void
+    {
+        $report = $this->doctor([self::response(200)])->run([
+            'baseUrl' => 'https://api.panoptid.online/',
+            'apiKey' => self::KEY,
+            'hmacSecret' => self::SECRET,
+            'samples' => 5,
+        ]);
+
+        self::assertTrue($report['ok']);
+        self::assertSame(Client::VERSION, $report['version']);
+        self::assertSame('https://api.panoptid.online', $report['baseUrl']);
+        foreach (['php', 'extensions', 'tls', 'hmac', 'hmac-secret', 'config', 'reachability', 'api-key', 'clock'] as $id) {
+            self::assertContains(self::check($report, $id)['status'], [Doctor::OK, Doctor::WARN], $id);
+        }
+        self::assertSame(Doctor::OK, self::check($report, 'hmac')['status']);
+        self::assertSame(Doctor::OK, self::check($report, 'api-key')['status']);
+        self::assertSame(Doctor::OK, self::check($report, 'clock')['status']);
+        self::assertStringContainsString('5 of 5 cold request(s) answered', self::check($report, 'reachability')['message']);
+        self::assertStringContainsString('connect+TLS p50 120 ms, p95 120 ms; total p50 171 ms, p95 171 ms', self::check($report, 'latency')['message']);
+        self::assertSame(['connectTimeoutMs' => 300, 'timeoutMs' => 500, 'eventsTimeoutMs' => 1000], $report['recommendation']);
+
+        // Every sample is a cold request on its own transport, spaced out, to the read-only route.
+        self::assertCount(5, $this->transports);
+        self::assertSame([150, 150, 150, 150], $this->sleeps);
+        foreach ($this->transports as $transport) {
+            self::assertSame(1, $transport->count());
+            $request = $transport->last();
+            self::assertSame('GET', $request['method']);
+            self::assertSame('https://api.panoptid.online/v1/netintel/8.8.8.8', $request['url']);
+            self::assertSame('Bearer ' . self::KEY, $request['headers']['Authorization']);
+            self::assertNull($request['body']);
+        }
+    }
+
+    public function testFarAwayHostGetsLargerTimeouts(): void
+    {
+        $slow = self::response(200, self::NOW, ['connect_ms' => 190.0, 'appconnect_ms' => 590.0, 'total_ms' => 790.0]);
+
+        $report = $this->doctor([$slow])->run(['apiKey' => self::KEY, 'samples' => 3]);
+
+        self::assertSame(['connectTimeoutMs' => 900, 'timeoutMs' => 1200, 'eventsTimeoutMs' => 2400], $report['recommendation']);
+        self::assertStringContainsString("connectTimeoutMs = 900\n", Doctor::render($report));
+    }
+
+    /**
+     * @dataProvider timeoutRecommendations
+     *
+     * @param list<float> $tls
+     * @param list<float> $total
+     * @param array{connectTimeoutMs: int, timeoutMs: int, eventsTimeoutMs: int} $expected
+     */
+    public function testRecommendTimeouts(array $tls, array $total, array $expected): void
+    {
+        $actual = Doctor::recommendTimeouts($tls, $total);
+
+        self::assertSame($expected, $actual);
+        self::assertLessThanOrEqual($actual['timeoutMs'], $actual['connectTimeoutMs']);
+        self::assertGreaterThanOrEqual(min(10000, 2 * $actual['timeoutMs']), $actual['eventsTimeoutMs']);
+    }
+
+    /**
+     * @return array<string, array{0: list<float>, 1: list<float>, 2: array{connectTimeoutMs: int, timeoutMs: int, eventsTimeoutMs: int}}>
+     */
+    public static function timeoutRecommendations(): array
+    {
+        return [
+            'same region: never below the defaults' => [[20.0, 25.0, 30.0], [40.0, 45.0, 60.0], ['connectTimeoutMs' => 300, 'timeoutMs' => 500, 'eventsTimeoutMs' => 1000]],
+            'no measurements' => [[], [], ['connectTimeoutMs' => 300, 'timeoutMs' => 500, 'eventsTimeoutMs' => 1000]],
+            'another continent' => [[400.0, 400.0, 400.0], [600.0, 600.0, 600.0], ['connectTimeoutMs' => 600, 'timeoutMs' => 900, 'eventsTimeoutMs' => 1800]],
+            'p95 drives the result, not the median' => [
+                [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 800.0],
+                [150.0, 150.0, 150.0, 150.0, 150.0, 150.0, 150.0, 150.0, 150.0, 900.0],
+                ['connectTimeoutMs' => 1200, 'timeoutMs' => 1400, 'eventsTimeoutMs' => 2800],
+            ],
+            'capped at the SDK maximum' => [[9000.0], [9500.0], ['connectTimeoutMs' => 10000, 'timeoutMs' => 10000, 'eventsTimeoutMs' => 10000]],
+        ];
+    }
+
+    public function testPercentile(): void
+    {
+        $values = [];
+        for ($i = 20; $i >= 1; $i--) {
+            $values[] = (float) $i;
+        }
+
+        self::assertSame(19.0, Doctor::percentile($values, 95.0));
+        self::assertSame(10.0, Doctor::percentile($values, 50.0));
+        self::assertSame(20.0, Doctor::percentile($values, 100.0));
+        self::assertSame(1.0, Doctor::percentile($values, 0.0));
+        self::assertSame(7.5, Doctor::percentile([7.5], 95.0));
+        self::assertSame(0.0, Doctor::percentile([], 95.0));
+    }
+
+    /**
+     * @dataProvider clockSkews
+     */
+    public function testClockSkewGuard(int $skew, string $expectedStatus, string $expectedText): void
+    {
+        [$status, $message] = Doctor::assessClockSkew($skew);
+
+        self::assertSame($expectedStatus, $status);
+        self::assertStringContainsString($expectedText, $message);
+    }
+
+    /**
+     * @return array<string, array{0: int, 1: string, 2: string}>
+     */
+    public static function clockSkews(): array
+    {
+        return [
+            'in sync' => [0, Doctor::OK, '0 s ahead of'],
+            'two minutes ahead' => [120, Doctor::OK, '120 s ahead of'],
+            'drifting' => [121, Doctor::WARN, 'synchronise the clock'],
+            'at the limit' => [300, Doctor::WARN, '300 s ahead of'],
+            'beyond the limit' => [301, Doctor::FAIL, '422 out_of_range'],
+            'behind' => [-301, Doctor::FAIL, '301 s behind'],
+        ];
+    }
+
+    public function testClockSkewIsMeasuredAgainstTheServerDateHeader(): void
+    {
+        $report = $this->doctor([self::response(200, self::NOW - 400)])->run(['apiKey' => self::KEY, 'samples' => 3]);
+
+        self::assertFalse($report['ok']);
+        $clock = self::check($report, 'clock');
+        self::assertSame(Doctor::FAIL, $clock['status']);
+        self::assertStringContainsString('400 s ahead of the Argus server clock', $clock['message']);
+    }
+
+    public function testMissingDateHeaderIsAWarning(): void
+    {
+        $response = new Response(200, [], '{"ip":"8.8.8.8"}', '', ['total_ms' => 50.0, 'connect_ms' => 10.0]);
+
+        $report = $this->doctor([$response])->run(['apiKey' => self::KEY, 'samples' => 3]);
+
+        self::assertTrue($report['ok']);
+        self::assertSame(Doctor::WARN, self::check($report, 'clock')['status']);
+    }
+
+    /**
+     * @dataProvider apiKeyOutcomes
+     */
+    public function testApiKeyCheck(string $apiKey, int $status, string $expectedStatus, string $expectedText, bool $expectedOk): void
+    {
+        $report = $this->doctor([self::response($status)])->run(['apiKey' => $apiKey, 'samples' => 3]);
+
+        $check = self::check($report, 'api-key');
+        self::assertSame($expectedStatus, $check['status']);
+        self::assertStringContainsString($expectedText, $check['message']);
+        self::assertSame($expectedOk, $report['ok']);
+        self::assertSame($apiKey !== '', isset($this->transports[0]->last()['headers']['Authorization']));
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: int, 2: string, 3: string, 4: bool}>
+     */
+    public static function apiKeyOutcomes(): array
+    {
+        return [
+            'accepted' => [self::KEY, 200, Doctor::OK, 'API key accepted', true],
+            'rejected' => [self::KEY, 401, Doctor::FAIL, 'API key rejected (HTTP 401)', false],
+            'forbidden' => [self::KEY, 403, Doctor::FAIL, 'API key rejected (HTTP 403)', false],
+            'rate limited' => [self::KEY, 429, Doctor::WARN, 'rate limited', true],
+            'server error' => [self::KEY, 503, Doctor::WARN, 'Unexpected HTTP 503', true],
+            'wrong endpoint' => [self::KEY, 404, Doctor::FAIL, 'baseUrl does not point at an Argus API', false],
+            'no key, endpoint asks for one' => ['', 401, Doctor::INFO, 'ARGUS_API_KEY is not set', true],
+            'no key, endpoint is open' => ['', 200, Doctor::WARN, 'answered 200 instead of 401', true],
+        ];
+    }
+
+    public function testUnreachableEndpoint(): void
+    {
+        $report = $this->doctor([Response::transportError('curl error 28: Connection timed out after 5001 milliseconds')])
+            ->run(['apiKey' => self::KEY, 'samples' => 3]);
+
+        self::assertFalse($report['ok']);
+        self::assertNull($report['recommendation']);
+        $check = self::check($report, 'reachability');
+        self::assertSame(Doctor::FAIL, $check['status']);
+        self::assertStringContainsString('No HTTP response from https://api.panoptid.online in 3 attempt(s): curl error 28', $check['message']);
+        self::assertStringContainsString('Result: FAILED (1 failure(s)', Doctor::render($report));
+    }
+
+    public function testPartialFailuresAreAWarning(): void
+    {
+        $report = $this->doctor([
+            self::response(200),
+            Response::transportError('curl error 28: timed out'),
+            new \RuntimeException('boom'),
+            self::response(200),
+        ])->run(['apiKey' => self::KEY, 'samples' => 4]);
+
+        self::assertTrue($report['ok']);
+        $check = self::check($report, 'reachability');
+        self::assertSame(Doctor::WARN, $check['status']);
+        self::assertStringContainsString('2 of 4 cold request(s) answered; 2 failed (last error: transport exception: RuntimeException)', $check['message']);
+    }
+
+    public function testSampleCountIsClamped(): void
+    {
+        $this->doctor([self::response(200)])->run(['apiKey' => self::KEY, 'samples' => 1]);
+        self::assertCount(3, $this->transports);
+
+        $this->doctor([self::response(200)])->run(['apiKey' => self::KEY, 'samples' => 5000]);
+        self::assertCount(100, $this->transports);
+
+        $this->doctor([self::response(200)])->run(['apiKey' => self::KEY]);
+        self::assertCount(20, $this->transports);
+    }
+
+    public function testLocalChecksOnly(): void
+    {
+        $report = $this->doctor([self::response(200)])->run(['network' => false]);
+
+        self::assertTrue($report['ok']);
+        self::assertSame([], $this->transports);
+        self::assertSame(Doctor::INFO, self::check($report, 'network')['status']);
+        self::assertSame(Doctor::INFO, self::check($report, 'hmac-secret')['status']);
+        self::assertNull($report['recommendation']);
+        self::assertSame('https://api.panoptid.online', $report['baseUrl']);
+    }
+
+    public function testInsecureEndpointIsRefusedBeforeAnyRequest(): void
+    {
+        $report = $this->doctor([self::response(200)])->run(['baseUrl' => 'http://argus.example.com', 'apiKey' => self::KEY]);
+
+        self::assertFalse($report['ok']);
+        self::assertSame(Doctor::FAIL, self::check($report, 'config')['status']);
+        self::assertSame([], $this->transports, 'the API key is never sent over plain HTTP');
+    }
+
+    /**
+     * @dataProvider hmacSecrets
+     */
+    public function testHmacSecretChecks(string $secret, string $version, string $expectedStatus): void
+    {
+        $report = $this->doctor([self::response(200)])->run(['network' => false, 'hmacSecret' => $secret, 'hmacKeyVersion' => $version]);
+
+        self::assertSame($expectedStatus, self::check($report, 'hmac-secret')['status']);
+        self::assertStringNotContainsString($secret === '' ? 'never-present' : $secret, (string) json_encode($report));
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string, 2: string}>
+     */
+    public static function hmacSecrets(): array
+    {
+        return [
+            'not set' => ['', '', Doctor::INFO],
+            'strong' => [self::SECRET, 'v1', Doctor::OK],
+            'default version' => [self::SECRET, '', Doctor::OK],
+            'short' => ['short-secret', 'v1', Doctor::WARN],
+            'bad version' => [self::SECRET, 'one', Doctor::FAIL],
+        ];
+    }
+
+    public function testGoldenVectorIsTheOneOfTheSpecification(): void
+    {
+        self::assertSame(
+            Doctor::VECTOR_HASH,
+            (new EntityHasher(Doctor::VECTOR_SECRET))->hashPhone(Doctor::VECTOR_PHONE)
+        );
+        self::assertSame(
+            Doctor::VECTOR_HASH,
+            'v1:' . hash_hmac('sha256', 'phone:' . Doctor::VECTOR_PHONE, Doctor::VECTOR_SECRET)
+        );
+        self::assertSame('/v1/netintel/8.8.8.8', Doctor::PROBE_PATH);
+    }
+
+    public function testReportNeverContainsASecret(): void
+    {
+        $report = $this->doctor([self::response(401)])->run(['apiKey' => self::KEY, 'hmacSecret' => self::SECRET, 'samples' => 3]);
+
+        foreach ([(string) json_encode($report), Doctor::render($report)] as $output) {
+            self::assertStringNotContainsString(self::KEY, $output);
+            self::assertStringNotContainsString(self::SECRET, $output);
+        }
+    }
+
+    public function testRender(): void
+    {
+        $text = Doctor::render($this->doctor([self::response(200)])->run(['apiKey' => self::KEY, 'samples' => 3]));
+
+        self::assertStringStartsWith('PanoptID Argus doctor (panoptid/argus-php ' . Client::VERSION . ")\nEndpoint: https://api.panoptid.online\n", $text);
+        self::assertMatchesRegularExpression('/^\[ OK \] api-key\s+API key accepted/m', $text);
+        self::assertStringContainsString("Recommended timeouts for this host:\n  connectTimeoutMs = 300\n  timeoutMs        = 500\n  eventsTimeoutMs  = 1000\n", $text);
+        self::assertMatchesRegularExpression('/\nResult: OK \(0 failure\(s\), [0-9]+ warning\(s\)\)\n\z/', $text);
+    }
+
+    public function testCommandLine(): void
+    {
+        if (!function_exists('proc_open')) {
+            self::markTestSkipped('proc_open is not available.');
+        }
+
+        [$code, $output] = self::runCommand(['--no-network']);
+        self::assertSame(0, $code, $output);
+        self::assertStringContainsString('HMAC-SHA256 test vector matches the specification.', $output);
+        self::assertStringContainsString('Result: OK', $output);
+
+        [$code, $output] = self::runCommand(['--no-network', '--json'], ['ARGUS_HMAC_SECRET' => 'short']);
+        self::assertSame(0, $code, $output);
+        $report = json_decode($output, true);
+        self::assertIsArray($report);
+        self::assertTrue($report['ok']);
+        self::assertSame(Doctor::WARN, self::check($report, 'hmac-secret')['status']);
+
+        [$code, $output] = self::runCommand(['--no-network', '--base-url=http://argus.example.com']);
+        self::assertSame(1, $code, $output);
+        self::assertStringContainsString('[FAIL] config', $output);
+
+        [$code, $output] = self::runCommand(['--help']);
+        self::assertSame(0, $code);
+        self::assertStringContainsString('Usage: argus-doctor [options]', $output);
+
+        [$code] = self::runCommand(['--api-key=secret']);
+        self::assertSame(2, $code, 'secrets are accepted from the environment only');
+    }
+
+    public function testCommandLineAgainstALoopbackServer(): void
+    {
+        if (!function_exists('proc_open')) {
+            self::markTestSkipped('proc_open is not available.');
+        }
+        $server = LoopbackServer::start();
+        if ($server === null) {
+            self::markTestSkipped('The loopback test server could not be started.');
+        }
+
+        try {
+            $arguments = ['--base-url=' . $server->getBaseUrl(), '--samples=3'];
+
+            [$code, $output] = self::runCommand($arguments, ['ARGUS_API_KEY' => 'test-api-key']);
+            self::assertSame(0, $code, $output);
+            self::assertStringContainsString('3 of 3 cold request(s) answered.', $output);
+            self::assertStringContainsString('API key accepted (/v1/netintel/8.8.8.8 answered 200).', $output);
+            self::assertMatchesRegularExpression('/\[ OK \] clock\s+This host is [0-9] s (ahead of|behind) the Argus server clock/', $output);
+            self::assertStringContainsString('connectTimeoutMs = 300', $output);
+
+            [$code, $output] = self::runCommand($arguments, ['ARGUS_API_KEY' => 'wrong-api-key']);
+            self::assertSame(1, $code, $output);
+            self::assertStringContainsString('API key rejected (HTTP 401). Check ARGUS_API_KEY.', $output);
+            self::assertStringNotContainsString('wrong-api-key', $output);
+        } finally {
+            $server->stop();
+        }
+    }
+
+    /**
+     * @param list<string> $arguments
+     * @param array<string, string> $environment
+     *
+     * @return array{0: int, 1: string}
+     */
+    private static function runCommand(array $arguments, array $environment = []): array
+    {
+        $command = [PHP_BINARY];
+        $ini = php_ini_loaded_file();
+        if (is_string($ini) && $ini !== '') {
+            $command[] = '-c';
+            $command[] = $ini;
+        }
+        $command[] = dirname(__DIR__) . '/bin/argus-doctor';
+        foreach ($arguments as $argument) {
+            $command[] = $argument;
+        }
+
+        $inherited = getenv();
+        foreach (array_keys($inherited) as $name) {
+            if (strncmp((string) $name, 'ARGUS_', 6) === 0) {
+                unset($inherited[$name]);
+            }
+        }
+
+        $process = proc_open(
+            $command,
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes,
+            dirname(__DIR__),
+            $environment + $inherited
+        );
+        self::assertIsResource($process);
+        fclose($pipes[0]);
+        $output = (string) stream_get_contents($pipes[1]) . (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+
+        return [proc_close($process), $output];
+    }
+}
