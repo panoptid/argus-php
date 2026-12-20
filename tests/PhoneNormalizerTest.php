@@ -43,12 +43,14 @@ final class PhoneNormalizerTest extends TestCase
             'KZ national 8' => ['8 700 000 01 23', 'KZ', '+77000000123'],
             'lower-case hint' => ['8 (900) 000-01-23', 'ru', '+79000000123'],
             '8 + ten digits without a country stays as typed' => ['89000000123', null, '+89000000123'],
-            '8 + ten digits with another country stays as typed' => ['89000000123', 'VN', '+89000000123'],
+            'another country never turns 8 + ten digits into +7' => ['89000000123', 'ID', '+6289000000123'],
+            'too long for a Vietnamese national number' => ['89000000123', 'VN', null],
             'Vietnam without plus is not rewritten to +7' => ['84912345678', null, '+84912345678'],
             'Vietnam without plus, Vietnam hint' => ['84912345678', 'VN', '+84912345678'],
             'Cambodia without plus is not rewritten to +7' => ['85512345678', 'KH', '+85512345678'],
             'China without plus is not rewritten to +7' => ['8613800000123', 'CN', '+8613800000123'],
-            'RU hint, 8 with nine digits is left alone' => ['8900000012', 'RU', '+8900000012'],
+            'RU hint, 8 with nine digits is not a trunk prefix' => ['8900000012', 'RU', '+78900000012'],
+            'RU hint, 8 with eight digits is rejected' => ['890000001', 'RU', null],
             'RU hint, already international' => ['79000000123', 'RU', '+79000000123'],
 
             // Trunk "0" of the major markets.
@@ -71,7 +73,30 @@ final class PhoneNormalizerTest extends TestCase
             'Germany' => ['0151 00000123', 'DE', '+4915100000123'],
             'Belarus 80 trunk' => ['8 029 000-01-23', 'BY', '+375290000123'],
             'trunk rule needs its country' => ['08120000123', null, null],
-            'country without a trunk rule' => ['2025550123', 'US', '+2025550123'],
+            'country without a trunk rule' => ['2025550123', 'US', '+12025550123'],
+
+            // The country's own calling code, already typed or put in front. Another
+            // country's calling code is never guessed.
+            'US national number is not read as Egypt' => ['2025550123', 'US', '+12025550123'],
+            'US number with its calling code' => ['12025550123', 'US', '+12025550123'],
+            'US number of the wrong length' => ['202555012', 'US', null],
+            'Canada shares +1' => ['4165550123', 'CA', '+14165550123'],
+            'Canada with its calling code' => ['14165550123', 'ca', '+14165550123'],
+            'Indonesia without trunk is not read as Japan' => ['8123456789', 'ID', '+628123456789'],
+            'Indonesia with its calling code' => ['6281200000123', 'ID', '+6281200000123'],
+            'Russia without trunk' => ['9000000123', 'RU', '+79000000123'],
+            'Kazakhstan with its calling code' => ['77000000123', 'KZ', '+77000000123'],
+            'UK with its calling code' => ['447700900123', 'GB', '+447700900123'],
+            'Vietnam mobile 084 without trunk' => ['842345678', 'VN', '+84842345678'],
+            'Thailand mobile 066 without trunk' => ['661234567', 'TH', '+66661234567'],
+            'India mobile starting with 91' => ['9123456789', 'IN', '+919123456789'],
+            'India with its calling code' => ['919123456789', 'IN', '+919123456789'],
+            'Iran mobile 0998 without trunk' => ['9981234567', 'IR', '+989981234567'],
+            'Belarus without trunk' => ['290000123', 'BY', '+375290000123'],
+            'Belarus with its calling code' => ['375290000123', 'BY', '+375290000123'],
+            'too long for the country' => ['123456789012345', 'ID', null],
+            'unknown country reads digits as international' => ['6281200000123', 'ZZ', '+6281200000123'],
+            'empty country reads digits as international' => ['6281200000123', ' ', '+6281200000123'],
 
             // Digits typed with a non-Latin keyboard.
             'Persian digits' => ["\u{06F0}\u{06F9}\u{06F1}\u{06F2} \u{06F0}\u{06F0}\u{06F0} \u{06F0}\u{06F1}\u{06F2}\u{06F3}", 'IR', '+989120000123'],

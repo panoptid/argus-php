@@ -33,6 +33,29 @@ final class EntityHasherTest extends TestCase
     }
 
     /**
+     * The vectors the Go and .NET SDKs test and document: every SDK must produce the same
+     * hashes, or Argus would see two different people.
+     */
+    public function testCrossSdkGoldenVectors(): void
+    {
+        $hasher = new EntityHasher('argus-example-hmac-secret-change-me', 'v1');
+
+        self::assertSame('v1:06bf8ce17689765d9dde5877a7900c0b3206b4eec711bcad1ed93447e68e0ac5', $hasher->hashPhone('+12025550100'));
+        self::assertSame('v1:cd271772dee1fafb508a3abb967eae72dd6d4171d15cb573327a8a9849e5280a', $hasher->hashAccount('user_42@example.com'));
+        self::assertSame('v1:7dec0f52d9b95fb4ad69a735d617dea3776e6d5cb8b82d688014668d2cc80649', $hasher->hashDevice('dev-9f8e7d6c'));
+
+        // Trimming removes space, tab, line feed, carriage return, NUL and vertical tab, as in Go and .NET.
+        self::assertSame(
+            'v1:cd271772dee1fafb508a3abb967eae72dd6d4171d15cb573327a8a9849e5280a',
+            $hasher->hashAccount(" \t\r\n\x00\x0bUser_42@Example.COM\n ")
+        );
+        self::assertSame(
+            'v1:7dec0f52d9b95fb4ad69a735d617dea3776e6d5cb8b82d688014668d2cc80649',
+            $hasher->hashDevice("\x00 dev-9f8e7d6c\x0b\t")
+        );
+    }
+
+    /**
      * @dataProvider goldenVectors
      */
     public function testGoldenVectors(string $version, string $kind, string $canonical, string $expected): void

@@ -295,6 +295,78 @@ final class CurlTransportTest extends TestCase
         self::assertCount(1, $logger->messages('error'));
     }
 
+    public function testLoopbackEndpointNeverGoesThroughAProxyFromTheEnvironment(): void
+    {
+        $names = ['http_proxy', 'HTTP_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY'];
+        $saved = [];
+        foreach ($names as $name) {
+            $saved[$name] = getenv($name);
+        }
+        $url = $this->url('/echo');
+
+        try {
+            foreach (['no_proxy', 'NO_PROXY'] as $name) {
+                putenv($name);
+            }
+            // Nothing listens on the discard port: a request sent to this proxy fails.
+            putenv('http_proxy=http://127.0.0.1:9');
+            putenv('all_proxy=http://127.0.0.1:9');
+
+            $response = (new CurlTransport(false))->request('GET', $url, [], null, 2000, 3000);
+        } finally {
+            foreach ($saved as $name => $value) {
+                putenv($value === false ? $name : $name . '=' . $value);
+            }
+        }
+
+        self::assertSame(200, $response->getStatusCode(), $response->getError());
+    }
+
+    public function testAForkedProcessNeverReusesTheHandleOfItsParent(): void
+    {
+        $transport = new CurlTransport();
+        $first = $transport->request('GET', $this->url('/echo'), [], null, 2000, 3000);
+        self::assertSame(200, $first->getStatusCode(), $first->getError());
+
+        $handle = \Closure::bind(static function (CurlTransport $transport) {
+            return $transport->handle;
+        }, null, CurlTransport::class);
+        $setPid = \Closure::bind(static function (CurlTransport $transport, int $pid): void {
+            $transport->pid = $pid;
+        }, null, CurlTransport::class);
+
+        $parentHandle = $handle($transport);
+        self::assertNotNull($parentHandle);
+        $inherited = CurlTransport::getInheritedHandleCount();
+
+        // What pcntl_fork() looks like from inside the object: getmypid() changed.
+        $setPid($transport, (int) getmypid() + 1);
+        $second = $transport->request('GET', $this->url('/echo'), [], null, 2000, 3000);
+
+        self::assertSame(200, $second->getStatusCode(), $second->getError());
+        self::assertSame($inherited + 1, CurlTransport::getInheritedHandleCount(), 'the parent handle is set aside, never freed');
+        self::assertNotSame($parentHandle, $handle($transport), 'the child opens its own connection');
+
+        $third = $transport->request('GET', $this->url('/echo'), [], null, 2000, 3000);
+        self::assertSame(200, $third->getStatusCode(), $third->getError());
+        self::assertSame($inherited + 1, CurlTransport::getInheritedHandleCount(), 'the child keeps reusing its own handle');
+    }
+
+    public function testJsonNestingIsBounded(): void
+    {
+        $nested = static function (int $depth): string {
+            return str_repeat('[', $depth) . str_repeat(']', $depth);
+        };
+
+        self::assertIsArray((new Response(200, [], $nested(Response::MAX_JSON_DEPTH - 1)))->getDecodedBody());
+        self::assertNull((new Response(200, [], $nested(Response::MAX_JSON_DEPTH)))->getDecodedBody());
+        self::assertNull((new Response(200, [], $nested(10000)))->getDecodedBody());
+        self::assertSame(
+            ['decision' => 'allow', 'reasons' => [['code' => 'x', 'details' => ['a' => [1]]]]],
+            (new Response(200, [], '{"decision":"allow","reasons":[{"code":"x","details":{"a":[1]}}]}'))->getDecodedBody()
+        );
+    }
+
     public function testResponseValueObject(): void
     {
         $response = new Response(200, ['X-Request-Id' => 'abc', 'RETRY-AFTER' => '3'], '[1,2]', '', ['total_ms' => 1.5]);

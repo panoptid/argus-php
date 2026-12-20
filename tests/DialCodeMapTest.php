@@ -140,7 +140,69 @@ final class DialCodeMapTest extends TestCase
             'leading zero is not E.164' => ['+0812000', 5, null],
             'too short' => ['+6', 5, null],
             'not digits' => ['+62abc12', 5, null],
+
+            // At least four digits stay hidden, whatever the configured length.
+            'short number keeps four digits hidden' => ['+6831234', 5, '+683'],
+            'short number, seven digits asked' => ['+6831234', 7, '+683'],
+            'eight digits, five asked' => ['+68312345', 5, '+6831'],
+            'nine digits, five asked' => ['+683123456', 5, '+68312'],
+            'six digits leave two' => ['+123456', 5, '+12'],
+            'five digits leave fewer than two' => ['+12345', 5, null],
+            'without plus' => ['6831234', 5, '+683'],
         ];
+    }
+
+    public function testPrefixAlwaysHidesTheLastFourDigits(): void
+    {
+        for ($length = 6; $length <= 15; $length++) {
+            $e164 = '+' . substr('683123456789012', 0, $length);
+            for ($digits = 2; $digits <= 7; $digits++) {
+                $prefix = DialCodeMap::safePrefix($e164, $digits);
+                self::assertNotNull($prefix, $e164);
+                self::assertLessThanOrEqual($length - DialCodeMap::HIDDEN_DIGITS, strlen($prefix) - 1, $e164);
+            }
+        }
+    }
+
+    /**
+     * @dataProvider callingCodeCases
+     *
+     * @param list<string> $expected
+     */
+    public function testCallingCodes(string $iso, array $expected): void
+    {
+        self::assertSame($expected, DialCodeMap::callingCodes($iso));
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: list<string>}>
+     */
+    public static function callingCodeCases(): array
+    {
+        return [
+            'United States' => ['US', ['1']],
+            'Canada' => ['CA', ['1']],
+            'Russia' => ['RU', ['7']],
+            'Kazakhstan' => ['KZ', ['7']],
+            'United Kingdom' => ['GB', ['44']],
+            'Jersey' => ['JE', ['44']],
+            'Indonesia' => ['ID', ['62']],
+            'two codes' => ['SH', ['247', '290']],
+            'lower case and spaces' => [' id ', ['62']],
+            'unknown' => ['ZZ', []],
+            'empty' => ['', []],
+        ];
+    }
+
+    public function testMajorMarketsHaveWellFormedCallingCodes(): void
+    {
+        foreach (['US', 'CA', 'RU', 'GB', 'ID', 'VN', 'TH', 'IN', 'BR', 'NG', 'EG', 'BY'] as $iso) {
+            $codes = DialCodeMap::callingCodes($iso);
+            self::assertNotSame([], $codes, $iso);
+            foreach ($codes as $code) {
+                self::assertMatchesRegularExpression('/\A[1-9][0-9]{0,2}\z/', $code, $iso);
+            }
+        }
     }
 
     public function testPrefixNeverRevealsMoreThanSevenDigits(): void

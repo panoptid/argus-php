@@ -41,5 +41,10 @@ return [
         // Set one to false to ignore the container for it.
         'cache' => 'Psr\SimpleCache\CacheInterface',
         'logger' => 'Psr\Log\LoggerInterface',
+
+        // false: an invalid configuration (a missing ARGUS_API_KEY, say) is logged at
+        // error level and the client fails open, instead of failing the first request
+        // that needs it. true: InvalidConfigException is thrown when the client is built.
+        'strictConfig' => false,
     ],
 ];

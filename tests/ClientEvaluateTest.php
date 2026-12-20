@@ -197,11 +197,23 @@ final class ClientEvaluateTest extends ClientTestCase
                 'v1:' . hash_hmac('sha256', 'phone:+12025550123', self::SECRET),
                 ['phone_prefix' => '+12', 'phone_country_iso' => 'US'],
             ],
-            'explicit country wins over the derived one' => [
+            'country derived from the phone wins over the explicit one' => [
                 [],
                 ['phone' => '+6281200000123', 'phone_country_iso' => 'SG'],
                 self::PHONE_HASH_ID,
-                ['phone_prefix' => '+62812', 'phone_country_iso' => 'SG'],
+                ['phone_prefix' => '+62812', 'phone_country_iso' => 'ID'],
+            ],
+            'explicit country is the fallback when the phone has no known country' => [
+                [],
+                ['phone' => '+999123456789', 'phone_country_iso' => 'sg'],
+                'v1:' . hash_hmac('sha256', 'phone:+999123456789', self::SECRET),
+                ['phone_prefix' => '+99912', 'phone_country_iso' => 'SG'],
+            ],
+            'short number keeps four digits out of the prefix' => [
+                [],
+                ['phone' => '+6831234'],
+                'v1:' . hash_hmac('sha256', 'phone:+6831234', self::SECRET),
+                ['phone_prefix' => '+683', 'phone_country_iso' => 'NU'],
             ],
             'explicit country is kept when the phone is unusable' => [
                 [],

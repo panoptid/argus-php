@@ -66,7 +66,8 @@ Environment:
   ARGUS_HMAC_SECRET        HMAC secret to sanity-check; it is never printed or sent
   ARGUS_HMAC_KEY_VERSION   Key version label (default: v1)
 
-Exit status: 0 when no check failed, 1 when at least one failed, 2 on a usage error.
+Exit status: 0 when no check failed, 1 when at least one failed, 2 on a usage error
+or when the report cannot be printed.
 
 TXT;
 
@@ -107,7 +108,12 @@ TXT;
     $report = (new \Panoptid\Argus\Doctor\Doctor())->run($options);
 
     if ($json) {
-        fwrite(STDOUT, json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+        $encoded = \Panoptid\Argus\Doctor\Doctor::toJson($report);
+        if ($encoded === null) {
+            fwrite(STDERR, 'argus-doctor: the report could not be encoded as JSON: ' . json_last_error_msg() . "\n");
+            exit(2);
+        }
+        fwrite(STDOUT, $encoded . "\n");
     } else {
         fwrite(STDOUT, \Panoptid\Argus\Doctor\Doctor::render($report));
     }

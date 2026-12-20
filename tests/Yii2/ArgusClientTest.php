@@ -205,16 +205,73 @@ final class ArgusClientTest extends TestCase
      *
      * @param array<string, mixed> $config
      */
-    public function testInitRejectsAnInvalidEnabledComponent(array $config, string $expectedMessage): void
+    public function testStrictConfigRejectsAnInvalidEnabledComponentInInit(array $config, string $expectedMessage): void
     {
         try {
-            $this->argus($config);
+            $this->argus($config + ['strictConfig' => true]);
             self::fail('Expected yii\base\InvalidConfigException');
         } catch (InvalidConfigException $e) {
             self::assertSame($expectedMessage, $e->getMessage());
             self::assertStringNotContainsString(self::KEY, $e->getMessage());
             self::assertStringNotContainsString(self::SECRET, $e->getMessage());
         }
+    }
+
+    /**
+     * @dataProvider invalidConfigurations
+     *
+     * @param array<string, mixed> $config
+     */
+    public function testAnInvalidEnabledComponentFailsOpenAndLogsOnceByDefault(array $config, string $expectedMessage): void
+    {
+        $argus = $this->argus($config);
+
+        self::assertSame(self::FAIL_OPEN, $argus->evaluateOtpSend(['phone' => '+79000000123']));
+        self::assertSame(self::FAIL_OPEN, $argus->evaluateLoginAttempt(['account_id' => 7]));
+        self::assertFalse($argus->recordOtpVerify(self::ID));
+        self::assertNull($argus->netIntel('8.8.8.8'));
+        self::assertNull($argus->lookup('8.8.8.8'));
+        self::assertSame(0, $this->transport->count());
+
+        $logs = $this->logs(Logger::LEVEL_ERROR);
+        self::assertCount(1, $logs, 'one error, not one per call');
+        self::assertSame(ArgusClient::class . '::config', $logs[0]['category']);
+        self::assertStringStartsWith($expectedMessage . ' Argus is disabled:', $logs[0]['message']);
+        self::assertStringContainsString('strictConfig', $logs[0]['message']);
+        self::assertStringNotContainsString(self::KEY, $logs[0]['message']);
+        self::assertStringNotContainsString(self::SECRET, $logs[0]['message']);
+    }
+
+    /**
+     * @dataProvider strictValues
+     *
+     * @param mixed $strict
+     */
+    public function testStrictConfigAcceptsTheUsualFlagSpellings($strict): void
+    {
+        $this->expectException(InvalidConfigException::class);
+
+        $this->argus(['apiKey' => '', 'strictConfig' => $strict]);
+    }
+
+    /**
+     * @return array<string, array{0: mixed}>
+     */
+    public static function strictValues(): array
+    {
+        return [
+            'true' => [true],
+            'one' => [1],
+            'string one' => ['1'],
+            'string true' => ['true'],
+        ];
+    }
+
+    public function testStrictConfigIsOffByDefault(): void
+    {
+        $defaults = (new \ReflectionClass(ArgusClient::class))->getDefaultProperties();
+
+        self::assertFalse($defaults['strictConfig']);
     }
 
     /**
@@ -494,6 +551,30 @@ final class ArgusClientTest extends TestCase
     public function testAnInvalidPropertySetAtRunTimeFailsOpen(): void
     {
         $argus = $this->argus();
+        $argus->baseUrl = 'http://argus.example.com';
+
+        self::assertSame(self::FAIL_OPEN, $argus->evaluateOtpSend(['phone' => '+79000000123']));
+        self::assertFalse($argus->recordOtpVerify(self::ID));
+        self::assertNull($argus->netIntel('8.8.8.8'));
+        self::assertNull($argus->lookup('8.8.8.8'));
+        self::assertSame(0, $this->transport->count());
+
+        $logs = $this->logs(Logger::LEVEL_ERROR);
+        self::assertCount(1, $logs);
+        self::assertSame(ArgusClient::class . '::config', $logs[0]['category']);
+        self::assertStringStartsWith('ArgusClient: Argus baseUrl must use https://.', $logs[0]['message']);
+
+        // Fixing the property brings the protection back.
+        $this->transport->always(FakeTransport::decision());
+        $argus->baseUrl = 'https://argus.example.com';
+        $argus->evaluateOtpSend(['phone' => '+79000000123']);
+        self::assertSame(1, $this->transport->count());
+        self::assertCount(1, $this->logs(Logger::LEVEL_ERROR));
+    }
+
+    public function testAnInvalidPropertySetAtRunTimeFailsOpenPerCallInStrictMode(): void
+    {
+        $argus = $this->argus(['strictConfig' => true]);
         $argus->baseUrl = 'http://argus.example.com';
 
         self::assertSame(self::FAIL_OPEN, $argus->evaluateOtpSend(['phone' => '+79000000123']));

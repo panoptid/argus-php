@@ -17,13 +17,19 @@ use Panoptid\Argus\Client;
  *  - an empty "Expect:" header removes the 100-continue round trip;
  *  - both timeouts are passed in milliseconds and are never zero (zero means
  *    "wait forever" to cURL);
- *  - a response body larger than 1 MiB aborts the transfer.
+ *  - a response body larger than 1 MiB aborts the transfer;
+ *  - a loopback endpoint (a keep-alive proxy on the same host) never goes through an
+ *    HTTP proxy from the environment, which would see the API key over plain HTTP.
  *
  * Connection reuse: the cURL handle is kept for the life of the PHP process, which
  * saves the TCP and TLS handshake for the second call of a request (evaluate, then
  * record an outcome) and for every call in a long-running worker. On PHP 8.5 and
  * later a persistent share handle additionally keeps DNS results, TLS sessions and
  * connections alive between PHP-FPM requests.
+ *
+ * Fork safety: a process created by pcntl_fork() never reuses the handle, the
+ * connection or the persistent share handle of its parent. Two processes talking over
+ * one socket would interleave their requests and read each other's answers.
  */
 final class CurlTransport implements TransportInterface
 {
@@ -53,6 +59,26 @@ final class CurlTransport implements TransportInterface
     private bool $shareResolved = false;
 
     /**
+     * Process that owns the handle and the share handle of this object.
+     */
+    private int $pid;
+
+    /**
+     * Handles inherited from a parent process, kept unused until this process exits.
+     * Freeing one would run libcurl's connection shutdown (a TLS close_notify, a last
+     * read) on a socket the parent is still using.
+     *
+     * @var list<mixed>
+     */
+    private static array $inherited = [];
+
+    /**
+     * Process that first used a persistent share handle. The share is global to the
+     * process, so a process forked from it must not use the share it inherited.
+     */
+    private static ?int $sharePid = null;
+
+    /**
      * @param bool $persistentConnections Reuse connections as described above. Pass false
      *                                    to open a fresh connection for every request.
      * @param string|null $userAgent Overrides the default User-Agent header.
@@ -65,6 +91,7 @@ final class CurlTransport implements TransportInterface
         $this->userAgent = $custom !== ''
             ? $custom
             : 'panoptid-argus-php/' . Client::VERSION . ' (PHP ' . PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION . ')';
+        $this->pid = self::currentPid();
     }
 
     public function __destruct()
@@ -98,6 +125,17 @@ final class CurlTransport implements TransportInterface
     public static function supportsPersistentShare(): bool
     {
         return function_exists('curl_share_init_persistent');
+    }
+
+    /**
+     * Number of handles this process inherited from its parent and set aside after a
+     * fork. For diagnostics and tests.
+     *
+     * @internal
+     */
+    public static function getInheritedHandleCount(): int
+    {
+        return count(self::$inherited);
     }
 
     /**
@@ -202,6 +240,9 @@ final class CurlTransport implements TransportInterface
             $options[CURLOPT_FRESH_CONNECT] = true;
             $options[CURLOPT_FORBID_REUSE] = true;
         }
+        if (defined('CURLOPT_NOPROXY') && self::isLoopbackUrl($url)) {
+            $options[CURLOPT_NOPROXY] = '*';
+        }
 
         if (curl_setopt_array($handle, $options) === false) {
             $this->releaseHandle();
@@ -249,6 +290,7 @@ final class CurlTransport implements TransportInterface
      */
     private function acquireHandle()
     {
+        $this->forgetInheritedHandles();
         if ($this->handle !== null) {
             curl_reset($this->handle);
 
@@ -269,6 +311,12 @@ final class CurlTransport implements TransportInterface
         $handle = $this->handle;
         $this->handle = null;
         if ($handle === null) {
+            return;
+        }
+        if ($this->pid !== self::currentPid()) {
+            // Inherited from the parent process: closing it could end the parent's connection.
+            self::$inherited[] = $handle;
+
             return;
         }
         // curl_close() has had no effect since PHP 8.0 and is deprecated in PHP 8.5:
@@ -293,6 +341,15 @@ final class CurlTransport implements TransportInterface
         $this->shareResolved = true;
 
         if ($this->persistent && function_exists('curl_share_init_persistent')) {
+            $pid = self::currentPid();
+            if (self::$sharePid === null) {
+                self::$sharePid = $pid;
+            }
+            if (self::$sharePid !== $pid) {
+                // This process was forked from one that uses the persistent share: its
+                // connections belong to the parent. Requests go without a share here.
+                return null;
+            }
             $locks = [];
             foreach (['CURL_LOCK_DATA_DNS', 'CURL_LOCK_DATA_SSL_SESSION', 'CURL_LOCK_DATA_CONNECT'] as $constant) {
                 if (defined($constant)) {
@@ -310,6 +367,47 @@ final class CurlTransport implements TransportInterface
         }
 
         return $this->share;
+    }
+
+    /**
+     * Sets the handles of the parent process aside when this process was forked from it.
+     */
+    private function forgetInheritedHandles(): void
+    {
+        $pid = self::currentPid();
+        if ($pid === $this->pid) {
+            return;
+        }
+        if ($this->handle !== null) {
+            self::$inherited[] = $this->handle;
+            $this->handle = null;
+        }
+        $this->share = null;
+        $this->shareResolved = false;
+        $this->pid = $pid;
+    }
+
+    private static function currentPid(): int
+    {
+        $pid = function_exists('getmypid') ? getmypid() : false;
+
+        return is_int($pid) ? $pid : 0;
+    }
+
+    /**
+     * Whether the URL points at this host: localhost, 127.0.0.0/8 or ::1.
+     */
+    private static function isLoopbackUrl(string $url): bool
+    {
+        $host = parse_url($url, PHP_URL_HOST);
+        if (!is_string($host)) {
+            return false;
+        }
+        $host = strtr(trim($host, '[]'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz');
+
+        return $host === 'localhost'
+            || $host === '::1'
+            || preg_match('/\A127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\z/', $host) === 1;
     }
 
     /**

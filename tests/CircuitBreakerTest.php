@@ -32,7 +32,7 @@ final class CircuitBreakerTest extends TestCase
         };
     }
 
-    private function breaker(?StateStoreInterface $store = null, int $threshold = 3, int $openSeconds = 15, ?RecordingLogger $logger = null, string $url = self::URL): CircuitBreaker
+    private function breaker(?StateStoreInterface $store = null, int $threshold = 3, int $openSeconds = 15, ?RecordingLogger $logger = null, string $url = self::URL, string $apiKey = ''): CircuitBreaker
     {
         return new CircuitBreaker(
             $store ?? new InMemoryStateStore($this->clock()),
@@ -40,7 +40,8 @@ final class CircuitBreakerTest extends TestCase
             $threshold,
             $openSeconds,
             new LoggerAdapter($logger),
-            $this->clock()
+            $this->clock(),
+            $apiKey
         );
     }
 
@@ -164,10 +165,60 @@ final class CircuitBreakerTest extends TestCase
         self::assertTrue($sameUrl->isOpen(), 'two clients of one endpoint share the state');
         self::assertFalse($staging->isOpen(), 'another endpoint is not affected');
 
-        self::assertSame(hash('sha1', self::URL), $production->getNamespace());
-        self::assertSame('argus.cb.' . hash('sha1', self::URL) . '.fails', $production->getFailuresKey());
-        self::assertSame('argus.cb.' . hash('sha1', self::URL) . '.open', $production->getOpenUntilKey());
+        $namespace = substr(hash('sha256', self::URL . "\n"), 0, 24);
+        self::assertSame($namespace, $production->getNamespace());
+        self::assertSame('argus.cb.' . $namespace . '.fails', $production->getFailuresKey());
+        self::assertSame('argus.cb.' . $namespace . '.open', $production->getOpenUntilKey());
         self::assertNotSame($production->getOpenUntilKey(), $staging->getOpenUntilKey());
+    }
+
+    public function testStateIsNamespacedByApiKey(): void
+    {
+        $store = new InMemoryStateStore($this->clock());
+        $tenantA = $this->breaker($store, 1, 15, null, self::URL, 'key-a');
+        $tenantB = $this->breaker($store, 1, 15, null, self::URL, 'key-b');
+        $sameKey = $this->breaker($store, 1, 15, null, self::URL, 'key-a');
+
+        $tenantA->open(60);
+
+        self::assertTrue($sameKey->isOpen(), 'two clients of one key share the state');
+        self::assertFalse($tenantB->isOpen(), 'a revoked key never opens the breaker of another key');
+        self::assertNotSame($tenantA->getNamespace(), $tenantB->getNamespace());
+    }
+
+    public function testNamespaceMatchesTheGoAndDotNetSdks(): void
+    {
+        // Go and .NET: "argus:breaker:" + hex(sha256(baseURL + "\n" + apiKey)[:12]).
+        $expected = substr(hash('sha256', self::URL . "\n" . 'ak_example'), 0, 24);
+
+        self::assertSame($expected, CircuitBreaker::namespaceFor(self::URL, 'ak_example'));
+        self::assertSame(24, strlen(CircuitBreaker::namespaceFor(self::URL, 'ak_example')));
+        self::assertSame($expected, $this->breaker(null, 3, 15, null, self::URL, 'ak_example')->getNamespace());
+        self::assertStringNotContainsString('ak_example', $this->breaker(null, 3, 15, null, self::URL, 'ak_example')->getOpenUntilKey());
+    }
+
+    public function testOpenPeriodIsCappedAtAnHour(): void
+    {
+        $breaker = $this->breaker();
+
+        $breaker->open(86400);
+
+        self::assertSame(CircuitBreaker::MAX_OPEN_SECONDS, $breaker->getRemainingOpenSeconds());
+    }
+
+    public function testAnOpenUntilFarInTheFutureIsTrustedForAnHourAtMost(): void
+    {
+        $store = new InMemoryStateStore($this->clock());
+        $breaker = $this->breaker($store);
+        // A corrupt or hostile shared cache entry, or a clock that jumped back.
+        $store->set($breaker->getOpenUntilKey(), $this->now + 30 * 86400, 30 * 86400);
+
+        self::assertTrue($breaker->isOpen());
+        self::assertSame(CircuitBreaker::MAX_OPEN_SECONDS, $breaker->getRemainingOpenSeconds());
+        self::assertSame($this->now + CircuitBreaker::MAX_OPEN_SECONDS, $store->get($breaker->getOpenUntilKey()));
+
+        $this->now += CircuitBreaker::MAX_OPEN_SECONDS + 1;
+        self::assertFalse($breaker->isOpen());
     }
 
     public function testKeysAreLegalForEveryCacheBackend(): void
