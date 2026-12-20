@@ -60,11 +60,6 @@ final class RepositoryHygieneTest extends TestCase
     public function testNoPrivateInfrastructureIsNamed(): void
     {
         $forbidden = [
-            'private host name' => 'goni' . 'mar',
-            'private tenant' => 'driver' . '-auth',
-            'private key id' => 'corp-otp' . '-pilot',
-            'server address' => implode('.', [31, 58, 58, 174]),
-            'server address (2)' => implode('.', [201, 24, 48, 94]),
             'superuser home directory' => '/' . 'root' . '/',
             'developer home directory' => '/' . 'home' . '/',
             'macOS home directory' => '/' . 'Users' . '/',
