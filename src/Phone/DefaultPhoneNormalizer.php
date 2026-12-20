@@ -21,19 +21,16 @@ namespace Panoptid\Argus\Phone;
  *  1. the national trunk rule of the country, when it has one: "0812..." with "ID"
  *     becomes "+62812...", "8 900 ..." with "RU" becomes "+7900...";
  *  2. otherwise digits that already start with the calling code of the country, and
- *     have a plausible length after it, are that number with "+" in front:
+ *     have the fixed national length where known, are that number with "+" in front:
  *     "6281200000123" with "ID", "12025550123" with "US";
- *  3. otherwise the calling code of the country is put in front, when the result has
- *     a plausible length: "2025550123" with "US" becomes "+12025550123".
+ *  3. otherwise, for a country whose national numbers all have the same length
+ *     (the North American Numbering Plan, Russia, Kazakhstan, India, Spain and ~25
+ *     others), the calling code is put in front when the digits have that length:
+ *     "2025550123" with "US" becomes "+12025550123".
  *
  * A different country's calling code is never guessed: "2025550123" with "US" never
  * becomes "+20..." (Egypt), and "8123456789" with "ID" never becomes "+81..." (Japan).
- * Digits that fit none of the three readings give null. "Plausible length" is the
- * national number length of the numbering plan where it is known and fixed (ten
- * digits after +1, +7, +90, +91 and +98, nine after +375, nine or ten after +84,
- * eight or nine after +66) and the E.164 limits elsewhere. The known lengths matter
- * when a national number itself starts with the calling code: "0842345678" typed
- * without its trunk zero in Vietnam is "+84842345678", not "+842345678".
+ * Digits that fit none of the three readings give null.
  *
  * Without a known country, digits without "+" are taken to be an international number
  * already. For full numbering-plan accuracy, implement PhoneNormalizerInterface on top
@@ -86,23 +83,17 @@ final class DefaultPhoneNormalizer implements PhoneNormalizerInterface
     ];
 
     /**
-     * National number lengths, [shortest, longest], of numbering plans where every
-     * number has one of a few known lengths.
+     * Exact national significant number length for calling codes whose national
+     * numbers, mobile and fixed alike, all have the same length. Other calling
+     * codes accept any length allowed by E.164.
      */
     private const NATIONAL_LENGTHS = [
-        '1' => [10, 10],
-        '7' => [10, 10],
-        '66' => [8, 9],
-        '84' => [9, 10],
-        '90' => [10, 10],
-        '91' => [10, 10],
-        '98' => [10, 10],
-        '375' => [9, 9],
+        '1' => 10, '7' => 10, '27' => 9, '30' => 10, '31' => 9, '33' => 9, '34' => 9,
+        '40' => 9, '41' => 9, '45' => 8, '47' => 8, '48' => 9, '52' => 10, '56' => 9,
+        '57' => 10, '58' => 10, '61' => 9, '65' => 8, '90' => 10, '91' => 10, '98' => 10,
+        '351' => 9, '375' => 9, '380' => 9, '420' => 9, '421' => 9, '852' => 8, '994' => 9,
+        '995' => 9,
     ];
-
-    private const MAX_E164_DIGITS = 15;
-
-    private const MIN_E164_DIGITS = 7;
 
     /**
      * First code point of each supported block of ten decimal digits.
@@ -200,18 +191,28 @@ final class DefaultPhoneNormalizer implements PhoneNormalizerInterface
         }
 
         foreach ($codes as $code) {
+            $length = self::NATIONAL_LENGTHS[$code] ?? 0;
             if (strncmp($digits, $code, strlen($code)) === 0
-                && self::isPlausible($code, substr($digits, strlen($code)))
+                && ($length === 0 || self::isValidNational($code, substr($digits, strlen($code)), $length))
             ) {
                 return '+' . $digits;
             }
         }
 
-        return self::isPlausible($codes[0], $digits) ? '+' . $codes[0] . $digits : null;
+        // A national number without trunk prefix, for a country whose numbers all
+        // have the same length.
+        foreach ($codes as $code) {
+            $length = self::NATIONAL_LENGTHS[$code] ?? 0;
+            if ($length > 0 && self::isValidNational($code, $digits, $length)) {
+                return '+' . $code . $digits;
+            }
+        }
+
+        return null;
     }
 
     /**
-     * @return list<string> Calling codes of the country, the one of its trunk rule first.
+     * @return list<string> Calling codes of the country in deterministic order.
      */
     private static function callingCodesOf(string $iso): array
     {
@@ -220,25 +221,24 @@ final class DefaultPhoneNormalizer implements PhoneNormalizerInterface
         if ($rule !== null) {
             $codes = array_values(array_unique(array_merge([$rule[1]], $codes)));
         }
+        sort($codes, SORT_STRING);
 
         return $codes;
     }
 
     /**
-     * Whether a national number can follow the calling code.
+     * Checks the fixed national length and the NANP area/exchange digit rule.
      */
-    private static function isPlausible(string $code, string $national): bool
+    private static function isValidNational(string $code, string $national, int $length): bool
     {
-        if ($national === '') {
+        if (strlen($national) !== $length || $national[0] === '0') {
             return false;
         }
-        $lengths = self::NATIONAL_LENGTHS[$code] ?? null;
-        if ($lengths !== null) {
-            return strlen($national) >= $lengths[0] && strlen($national) <= $lengths[1];
+        if ($code === '1') {
+            return $national[0] >= '2' && $national[3] >= '2';
         }
-        $total = strlen($code) + strlen($national);
 
-        return $total >= self::MIN_E164_DIGITS && $total <= self::MAX_E164_DIGITS;
+        return true;
     }
 
     private function applyTrunkRule(string $digits, string $iso): ?string
