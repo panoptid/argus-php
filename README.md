@@ -619,17 +619,16 @@ strict E.164:
   when that is absent, `defaultCountryIso`), in this order:
   1. the national trunk rule of the country: `0812...` with `ID` becomes `+62812...`,
      `0912...` with `VN` becomes `+84912...`;
-  2. digits that already start with the calling code of that country, with a plausible
-     length after it, get a `+`: `6281200000123` with `ID`, `12025550123` with `US`;
-  3. otherwise the calling code of that country is put in front, when the length is
-     plausible: `2025550123` with `US` becomes `+12025550123`.
+  2. digits that already start with the calling code of that country (matching its fixed
+     national length where known) get a `+`: `6281200000123` with `ID`, `12025550123`
+     with `US`;
+  3. otherwise, for a country whose national numbers all have one fixed length (the
+     NANP, Russia, Kazakhstan, India, Spain and ~25 others), the calling code of that
+     country is put in front: `2025550123` with `US` becomes `+12025550123`.
 
   Another country's calling code is **never** guessed: `2025550123` with `US` is not
   read as Egypt (`+20`), `8123456789` with `ID` is not read as Japan (`+81`), and
-  digits that fit none of the three readings give no phone signals. Lengths are
-  checked exactly where the numbering plan fixes them (`+1`, `+7`, `+66`, `+84`,
-  `+90`, `+91`, `+98`, `+375`), so `842345678` with `VN` (a mobile number starting
-  with `084`) becomes `+84842345678`.
+  digits that fit none of the three readings give no phone signals.
 - "8 followed by ten digits means +7" applies **only** when the country is `RU` or
   `KZ`. Without that restriction Vietnamese (`84...`), Cambodian (`855...`) and
   Chinese (`86...`) numbers written without `+` would be rewritten into Russian ones.
