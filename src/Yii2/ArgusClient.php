@@ -81,13 +81,14 @@ class ArgusClient extends Component
     public $phonePrefixDigits = 5;
 
     /**
-     * Country used to read phone numbers written in national format.
+     * Country used to read phone numbers written in national format (without '+' or '00').
      *
-     * "RU" keeps the historical behaviour of this component (an eleven-digit number
-     * starting with 8 becomes +7). Set it to the country you serve, or to null when
-     * your numbers are always stored in international format.
+     * Defaults to null, matching Config: E.164 numbers and international digits without '+'
+     * work out of the box. Set this to a two-letter ISO 3166-1 alpha-2 code (for example
+     * 'ID' or 'RU') only when users enter national numbers without a country code (such as
+     * 0812... or 8900...).
      */
-    public ?string $defaultCountryIso = 'RU';
+    public ?string $defaultCountryIso = null;
 
     /**
      * @var int|string Time allowed for DNS, TCP and TLS, in milliseconds.
