@@ -216,6 +216,8 @@ class ArgusClient extends Component
      * Supported keys of $params, all optional:
      *  - phone (string): raw user phone; normalized to E.164 and hashed here, never sent
      *  - phone_country_iso (string): ISO 3166-1 alpha-2 country of the phone
+     *  - market_country_iso (string): optional ISO 3166-1 alpha-2 country of the business market/flow
+     *    (strictly opt-in, never derived automatically; requires Argus engine >= v3.1.0)
      *  - channel (string): sms | whatsapp | voice | email | web | mobile
      *  - account_id (string|int): your user identifier, hashed here
      *  - device_id (string): app or device identifier, hashed here
