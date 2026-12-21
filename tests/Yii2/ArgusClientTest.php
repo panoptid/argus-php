@@ -153,7 +153,7 @@ final class ArgusClientTest extends TestCase
             'hmacKeyVersion' => 'v1',
             'enabled' => true,
             'phonePrefixDigits' => 5,
-            'defaultCountryIso' => 'RU',
+            'defaultCountryIso' => null,
             'connectTimeoutMs' => 300,
             'timeoutMs' => 500,
             'eventsTimeoutMs' => 1000,
@@ -341,7 +341,7 @@ final class ArgusClientTest extends TestCase
     {
         $this->transport->queue(FakeTransport::decision(['decision' => 'challenge', 'reasons' => ['velocity_phone_1h']]));
 
-        $result = $this->argus()->evaluateOtpSend(['phone' => '8 (900) 000-01-23', 'channel' => 'sms']);
+        $result = $this->argus(['defaultCountryIso' => 'RU'])->evaluateOtpSend(['phone' => '8 (900) 000-01-23', 'channel' => 'sms']);
 
         self::assertSame(
             ['decision', 'decision_id', 'shadow_decision', 'reasons', 'degraded', 'fail_open', 'raw', 'ruleset_version'],
@@ -381,15 +381,25 @@ final class ArgusClientTest extends TestCase
         self::assertSame($this->argus()->hmacEntity('account', '42'), $body['entities']['account_hash']);
     }
 
-    public function testDefaultCountryIsRuAndCanBeChangedOrSwitchedOff(): void
+    public function testDefaultCountryIsNullAndCanBeConfigured(): void
     {
         $this->transport->always(FakeTransport::decision());
         $argus = $this->argus();
 
+        // Without a default country, digits without '+' are read as international.
+        $argus->evaluateOtpSend(['phone' => '6281200000123']);
+        self::assertSame(['phone_prefix' => '+62812', 'phone_country_iso' => 'ID'], $this->transport->lastJson()['attributes']);
+
+        $argus->evaluateOtpSend(['phone' => '89000000123']);
+        $body = $this->transport->lastJson();
+        self::assertSame($argus->hmacEntity('phone', '+89000000123'), $body['entities']['phone_hash']);
+        self::assertSame(['phone_prefix' => '+89000'], $body['attributes'], 'the prefix is sent even without a country');
+
+        $argus->defaultCountryIso = 'RU';
         $argus->evaluateOtpSend(['phone' => '89000000123']);
         self::assertSame(self::PHONE_HASH_RU, $this->transport->lastJson()['entities']['phone_hash']);
 
-        // A foreign number is never forced into the default country.
+        // A foreign number with '+' is never forced into the default country.
         $argus->evaluateOtpSend(['phone' => '+6281200000123']);
         self::assertSame(['phone_prefix' => '+62812', 'phone_country_iso' => 'ID'], $this->transport->lastJson()['attributes']);
 
@@ -755,11 +765,13 @@ final class ArgusClientTest extends TestCase
     {
         $argus = $this->argus();
 
-        self::assertSame('+79000000123', $argus->normalizeE164('8 (900) 000-01-23'));
         self::assertSame('+79000000123', $argus->normalizeE164('+7 900 000-01-23'));
         self::assertSame('+6281200000123', $argus->normalizeE164('+62 812-0000-0123'));
         self::assertNull($argus->normalizeE164('not a phone'));
         self::assertNull($argus->normalizeE164(''));
+
+        $argusRu = $this->argus(['defaultCountryIso' => 'RU']);
+        self::assertSame('+79000000123', $argusRu->normalizeE164('8 (900) 000-01-23'));
 
         self::assertSame('+79000', $argus->safePhonePrefix('+79000000123'));
         self::assertSame('+79', $argus->safePhonePrefix('+79000000123', 2));

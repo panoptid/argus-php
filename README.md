@@ -42,6 +42,7 @@ One package covers plain PHP, **Yii2** and **Yii3**.
 - [Quick start (plain PHP)](#quick-start-plain-php)
 - [Yii2](#yii2)
 - [Yii3](#yii3)
+- [Multi-country apps](#multi-country-apps)
 - [Configuration](#configuration)
 - [Timeouts](#timeouts)
 - [Fail-open behaviour and the circuit breaker](#fail-open-behaviour-and-the-circuit-breaker)
@@ -139,8 +140,8 @@ Register the component (`yiisoft/yii2` 2.0.14 or later):
         'class' => \Panoptid\Argus\Yii2\ArgusClient::class,
         'apiKey' => getenv('ARGUS_API_KEY'),
         'hmacSecret' => getenv('ARGUS_HMAC_SECRET'),
-        // Country used to read numbers typed in national format. Default: 'RU'.
-        'defaultCountryIso' => 'ID',
+        // Optional: only needed to parse national numbers typed without '+' (default: null).
+        // 'defaultCountryIso' => 'ID',
         // 'enabled' => YII_ENV_PROD,
     ],
 ],
@@ -219,7 +220,7 @@ array results. To migrate without touching configuration or call sites:
    | Default timeouts | 50 / 80 / 150 ms | 300 / 500 / 1000 ms (see [Timeouts](#timeouts)) |
    | `baseUrl` default | the endpoint you were given | `https://api.panoptid.online`; set `baseUrl` explicitly if yours differs |
    | `phone_prefix` | omitted when the country was unknown | sent whenever the number is valid, never with fewer than four digits hidden |
-   | Digits without `+` | taken as an international number when no trunk rule matched | read in `defaultCountryIso` (`RU` by default): `9001234567` becomes `+79001234567`, and a foreign number typed without `+` (`6281200000123`) gives no phone signals. Set `defaultCountryIso` to `null` if your users type foreign numbers without `+`. |
+   | Digits without `+` | taken as an international number when no trunk rule matched | `defaultCountryIso` defaults to `null`, so digits without `+` are read as international (e.g. `6281200000123` becomes `+6281200000123`). If your legacy app passed national numbers without `+` (such as `89001234567`), set `'defaultCountryIso' => 'RU'` (or your market country) explicitly. |
    | `phone_country_iso` | the explicit value won | derived from the number first; the explicit value is the fallback |
    | Result array | seven keys | the same seven plus `ruleset_version` |
 
@@ -324,6 +325,38 @@ and the client is built disabled: every call fails open until the configuration 
 fixed. Set the param `'strictConfig' => true` to have `InvalidConfigException` thrown
 instead.
 
+## Multi-country apps
+
+If one application serves several countries or channels under a single API key, pass
+`market_country_iso` (ISO 3166-1 alpha-2) to tell Argus which business market the
+flow belongs to, separately from the destination phone country:
+
+```php
+// Plain PHP / Yii3:
+$decision = $argus->evaluateOtpSend([
+    'phone'              => $phone,        // E.164, e.g. '+4915123456789'
+    'ip'                 => $clientIp,
+    'channel'            => 'sms',         // 'sms', 'whatsapp', 'voice', ...
+    'market_country_iso' => $marketIso,    // e.g. 'ID' (the market/flow the user is registering in)
+]);
+
+// Yii2:
+$result = Yii::$app->argus->evaluateOtpSend([
+    'phone'              => $phone,
+    'channel'            => 'whatsapp',
+    'market_country_iso' => $marketIso,    // e.g. 'KZ'
+]);
+```
+
+`market_country_iso` is strictly opt-in: it is **never** inferred from
+`defaultCountryIso` (which only controls national phone-number parsing) or from the
+phone prefix. Sending it lets Argus compare the business market against the
+destination phone country and break down conversion and savings by `(market, channel)`.
+
+> **Requires Argus engine `>= v3.1.0`.** Older engines reject unknown fields with
+> HTTP 422 and the SDK fails open (`http_422`), disabling protection until the engine
+> is upgraded.
+
 ## Configuration
 
 Options are passed as the third argument of `Config`, as properties of the Yii2
@@ -337,7 +370,7 @@ Yii3 definition also read the environment variables.
 | `apiKey` | `ARGUS_API_KEY` | none | Bearer API key. Required when enabled. |
 | `hmacSecret` | `ARGUS_HMAC_SECRET` | none | Secret for hashing identifiers. Required when enabled. |
 | `hmacKeyVersion` | `ARGUS_HMAC_KEY_VERSION` | `v1` | Label of the secret: `v1`, `v2`, ... |
-| `defaultCountryIso` | `ARGUS_DEFAULT_COUNTRY_ISO` | none (`RU` in the Yii2 component) | Country used to read national phone formats. |
+| `defaultCountryIso` | `ARGUS_DEFAULT_COUNTRY_ISO` | none | Optional country used to parse national phone numbers typed without `+`. |
 | `phonePrefixDigits` | `ARGUS_PHONE_PREFIX_DIGITS` | `5` | Digits of the phone prefix sent to Argus, 2 to 7. |
 | `connectTimeoutMs` | `ARGUS_CONNECT_TIMEOUT_MS` | `300` | DNS + TCP + TLS budget. |
 | `timeoutMs` | `ARGUS_TIMEOUT_MS` | `500` | Total budget of an evaluation. |

@@ -7,6 +7,22 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-21
+
+### Changed
+
+- **Breaking (Yii2 only):** `Panoptid\Argus\Yii2\ArgusClient::$defaultCountryIso` now
+  defaults to `null` instead of `'RU'`, matching `Config`, Yii3, and the Go and .NET
+  SDKs. E.164 numbers and international digits without `+` now work out of the box in
+  multi-country apps. If your Yii2 application passes national Russian numbers without
+  `+` (such as `89001234567`), set `'defaultCountryIso' => 'RU'` explicitly in the
+  component configuration.
+
+### Added
+
+- Multi-country (`market_country_iso`) code examples for Plain PHP, Yii2, and Yii3 in
+  the README.
+
 ## [1.2.0] - 2026-12-21
 
 ### Added
@@ -152,7 +168,8 @@ First public release of `panoptid/argus-php`.
 - Secrets are redacted from logs, `var_dump()` output and, on PHP 8.2 and later,
   stack traces (`#[\SensitiveParameter]`).
 
-[Unreleased]: https://github.com/panoptid/argus-php/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/panoptid/argus-php/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/panoptid/argus-php/compare/v1.2.0...v2.0.0
 [1.2.0]: https://github.com/panoptid/argus-php/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/panoptid/argus-php/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/panoptid/argus-php/compare/v1.0.0...v1.0.1
