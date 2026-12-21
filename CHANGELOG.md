@@ -7,6 +7,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Optional `market_country_iso` parameter on `evaluateOtpSend()`, `evaluateLoginAttempt()`
+  and `evaluate()` (normalized uppercase ISO 3166-1 alpha-2, strictly opt-in and never
+  derived from `defaultCountryIso` or `DialCodeMap`). Setting `market_country_iso`
+  requires Argus engine `>= v3.1.0`.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

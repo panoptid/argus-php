@@ -129,6 +129,7 @@ final class ClientEvaluateTest extends ClientTestCase
 
         $this->client()->evaluateOtpSend([
             'phone' => '+6281200000123',
+            'market_country_iso' => 'id',
             'ip' => self::IP,
             'channel' => 'whatsapp',
             'account_id' => 'u-1',
@@ -144,7 +145,7 @@ final class ClientEvaluateTest extends ClientTestCase
         $body = $this->transport->lastJson();
         self::assertSame([], array_diff(array_keys($body), ['event_id', 'event_type', 'occurred_at', 'ip', 'entities', 'attributes', 'signals']));
         self::assertSame([], array_diff(array_keys($body['entities']), ['phone_hash', 'account_hash', 'device_hash']));
-        self::assertSame([], array_diff(array_keys($body['attributes']), ['phone_country_iso', 'phone_prefix', 'channel']));
+        self::assertSame([], array_diff(array_keys($body['attributes']), ['phone_country_iso', 'market_country_iso', 'phone_prefix', 'channel']));
         self::assertSame([], array_diff(array_keys($body['signals']), ['ja4', 'attestation']));
         self::assertSame(['status' => 'fail', 'provider' => 'app_attest', 'verified_at' => '2026-12-11T03:00:00Z'], $body['signals']['attestation']);
 
@@ -153,6 +154,55 @@ final class ClientEvaluateTest extends ClientTestCase
         self::assertStringNotContainsString('u-1', $raw);
         self::assertStringNotContainsString('user@example.com', $raw);
         self::assertStringNotContainsString(self::SECRET, $raw);
+    }
+
+    public function testMarketCountryIsoIsStrictlyOptInAndNormalized(): void
+    {
+        $this->transport->always(FakeTransport::decision());
+
+        // Never auto-derived from defaultCountryIso or the phone prefix when omitted.
+        $this->client(['defaultCountryIso' => 'ID'])->evaluateOtpSend([
+            'phone' => '0812-0000-0123',
+            'ip' => self::IP,
+        ]);
+        $omitted = $this->transport->lastJson();
+        self::assertSame(['phone_prefix' => '+62812', 'phone_country_iso' => 'ID'], $omitted['attributes']);
+        self::assertArrayNotHasKey('market_country_iso', $omitted['attributes']);
+
+        // Trimmed and uppercased independently of the destination phone country.
+        $this->client(['defaultCountryIso' => 'ID'])->evaluateOtpSend([
+            'phone' => '+491701234567',
+            'market_country_iso' => ' id ',
+            'channel' => 'sms',
+            'ip' => self::IP,
+        ]);
+        $foreign = $this->transport->lastJson();
+        self::assertSame(
+            [
+                'phone_prefix' => '+49170',
+                'phone_country_iso' => 'DE',
+                'market_country_iso' => 'ID',
+                'channel' => 'sms',
+            ],
+            $foreign['attributes']
+        );
+
+        // Standalone market_country_iso works without phone signals.
+        $this->client()->evaluateOtpSend([
+            'market_country_iso' => 'kz',
+            'ip' => self::IP,
+        ]);
+        $alone = $this->transport->lastJson();
+        self::assertSame(['market_country_iso' => 'KZ'], $alone['attributes']);
+
+        // Invalid values are silently omitted (fail-open).
+        foreach (['IDN', '12', '', '   ', 123] as $bad) {
+            $this->client()->evaluateOtpSend([
+                'market_country_iso' => $bad,
+                'ip' => self::IP,
+            ]);
+            self::assertArrayNotHasKey('attributes', $this->transport->lastJson());
+        }
     }
 
     /**

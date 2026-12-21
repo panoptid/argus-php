@@ -154,6 +154,8 @@ class Client
      * @param array<string, mixed> $params
      *   - phone (string): the number as entered; normalized and hashed locally, never sent
      *   - phone_country_iso (string): ISO 3166-1 alpha-2 country of the phone, when known
+     *   - market_country_iso (string): optional ISO 3166-1 alpha-2 country of the business market/flow
+     *     (strictly opt-in, never derived automatically; requires Argus engine >= v3.1.0)
      *   - channel (string): sms | whatsapp | voice | email | web | mobile
      *   - account_id (string|int): your user identifier; hashed locally
      *   - device_id (string): app installation or device identifier; hashed locally
@@ -626,6 +628,11 @@ class Client
         }
         if ($explicitIso !== null && !isset($attributes['phone_country_iso'])) {
             $attributes['phone_country_iso'] = $explicitIso;
+        }
+
+        $marketIso = self::countryIso($params['market_country_iso'] ?? null);
+        if ($marketIso !== null) {
+            $attributes['market_country_iso'] = $marketIso;
         }
 
         $account = self::scalarString($params['account_id'] ?? null);
