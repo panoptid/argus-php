@@ -83,10 +83,10 @@ class ArgusClient extends Component
     /**
      * Country used to read phone numbers written in national format (without '+' or '00').
      *
-     * Defaults to null, matching Config, Yii3, and the Go/.NET SDKs: E.164 numbers and
-     * international digits without '+' work out of the box. Set this to a two-letter
-     * ISO 3166-1 alpha-2 code (for example 'ID' or 'RU') only when users enter national
-     * numbers without a country code (such as 0812... or 8900...).
+     * Defaults to null, matching Config: E.164 numbers and international digits without '+'
+     * work out of the box. Set this to a two-letter ISO 3166-1 alpha-2 code (for example
+     * 'ID' or 'RU') only when users enter national numbers without a country code (such as
+     * 0812... or 8900...).
      */
     public ?string $defaultCountryIso = null;
 
