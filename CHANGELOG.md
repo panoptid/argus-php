@@ -7,6 +7,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-21
+
 ### Added
 
 - Optional `market_country_iso` parameter on `evaluateOtpSend()`, `evaluateLoginAttempt()`
@@ -150,7 +152,8 @@ First public release of `panoptid/argus-php`.
 - Secrets are redacted from logs, `var_dump()` output and, on PHP 8.2 and later,
   stack traces (`#[\SensitiveParameter]`).
 
-[Unreleased]: https://github.com/panoptid/argus-php/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/panoptid/argus-php/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/panoptid/argus-php/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/panoptid/argus-php/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/panoptid/argus-php/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/panoptid/argus-php/releases/tag/v1.0.0
