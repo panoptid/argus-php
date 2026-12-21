@@ -474,7 +474,7 @@ the address:
 | `ip` | string | End user's IPv4 or IPv6 address. Required unless an IP resolver is set. |
 | `phone` | string | As typed. Normalized and hashed locally. |
 | `phone_country_iso` | string | ISO 3166-1 alpha-2, when you know it. Also used to read a national format. |
-| `market_country_iso` | string | Optional ISO 3166-1 alpha-2 country of the business market/flow (strictly opt-in; never derived from `defaultCountryIso` or the phone prefix). Setting `market_country_iso` requires Argus engine `>= v3.1.0`. |
+| `market_country_iso` | string | Optional ISO 3166-1 alpha-2 country of the business market/flow (strictly opt-in; never derived from `defaultCountryIso` or the phone prefix). Setting `market_country_iso` requires Argus engine `>= v3.1.0`; older engines reject unknown fields with HTTP 422 and the client fails open (`http_422`), disabling protection until the engine is upgraded. |
 | `channel` | string | `sms`, `whatsapp`, `voice`, `email`, `web` or `mobile`. |
 | `account_id` | string or int | Your user id or login. Hashed locally. |
 | `device_id` | string | App installation or device id. Hashed locally. |
