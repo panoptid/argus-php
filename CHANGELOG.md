@@ -7,6 +7,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- Updated `Client::CHANNELS` to the well-known OTP delivery channels (`sms`, `whatsapp`,
+  `telegram`, `viber`, `voice`, `flashcall`, `push`, `rcs`, `email`, `line`, `zalo`,
+  `wechat`, `kakaotalk`), removing the non-delivery `web` and `mobile` presets.
+- `evaluateOtpSend()`, `evaluateLoginAttempt()`, and `evaluate()` now accept any
+  channel slug matching `^[a-z][a-z0-9_-]{1,31}$` (after trimming and ASCII
+  lowercasing), including custom local messengers (e.g. `vk`, `max`, `signal`) and
+  legacy wire values such as `web`. Malformed slugs remain fail-open and are omitted
+  from `attributes`. Non-legacy channels require Argus engine `>= v3.1.1`.
+
 ## [2.0.0] - 2026-12-21
 
 ### Changed

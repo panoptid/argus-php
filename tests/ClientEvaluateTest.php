@@ -404,9 +404,99 @@ final class ClientEvaluateTest extends ClientTestCase
                 ['ja4' => self::JA4],
                 null,
             ],
-            'unknown channel is dropped' => [['channel' => 'telegram'], null, null],
+            'invalid channel slug is dropped' => [['channel' => 'sms/wa'], null, null],
             'channel of the wrong type is dropped' => [['channel' => 5], null, null],
             'channel is lower-cased' => [['channel' => ' WhatsApp '], null, 'whatsapp'],
+        ];
+    }
+
+    public function testChannelsConstantListsWellKnownDeliveryChannelsWithoutLegacyWebOrMobile(): void
+    {
+        $expected = [
+            'sms',
+            'whatsapp',
+            'telegram',
+            'viber',
+            'voice',
+            'flashcall',
+            'push',
+            'rcs',
+            'email',
+            'line',
+            'zalo',
+            'wechat',
+            'kakaotalk',
+        ];
+        self::assertSame($expected, Client::CHANNELS);
+        self::assertNotContains('web', Client::CHANNELS);
+        self::assertNotContains('mobile', Client::CHANNELS);
+
+        $this->transport->always(FakeTransport::decision());
+        $client = $this->client();
+
+        foreach (Client::CHANNELS as $channel) {
+            $decision = $client->evaluateOtpSend(['channel' => $channel, 'ip' => self::IP]);
+            self::assertFalse($decision->isFailOpen());
+            self::assertSame($channel, $this->transport->lastJson()['attributes']['channel'] ?? null);
+        }
+    }
+
+    /**
+     * @dataProvider channelCases
+     *
+     * @param mixed $channel
+     */
+    public function testChannelSlugNormalizationAndValidation($channel, ?string $expected): void
+    {
+        $this->transport->queue(FakeTransport::decision());
+
+        $decision = $this->client()->evaluateOtpSend(['channel' => $channel, 'ip' => self::IP]);
+
+        self::assertFalse($decision->isFailOpen());
+        $body = $this->transport->lastJson();
+        if ($expected === null) {
+            self::assertArrayNotHasKey('attributes', $body);
+        } else {
+            self::assertSame(['channel' => $expected], $body['attributes']);
+        }
+    }
+
+    /**
+     * @return array<string, array{0: mixed, 1: string|null}>
+     */
+    public static function channelCases(): array
+    {
+        return [
+            'well-known telegram' => ['telegram', 'telegram'],
+            'well-known viber' => ['viber', 'viber'],
+            'well-known flashcall' => ['flashcall', 'flashcall'],
+            'well-known zalo' => ['zalo', 'zalo'],
+            'well-known line' => ['line', 'line'],
+            'custom short slug vk' => ['vk', 'vk'],
+            'custom slug with hyphen' => ['telegram-gateway', 'telegram-gateway'],
+            'custom slug with underscore' => ['whatsapp_business', 'whatsapp_business'],
+            'custom slug with digit' => ['a0', 'a0'],
+            'max length 32 chars' => ['a' . str_repeat('b', 31), 'a' . str_repeat('b', 31)],
+            'uppercase normalized to lowercase' => ['Telegram', 'telegram'],
+            'uppercase and padded normalized' => ['  Telegram-Gateway  ', 'telegram-gateway'],
+            'legacy wire value web still matches slug' => ['web', 'web'],
+            'legacy wire value mobile still matches slug' => ['mobile', 'mobile'],
+            'too short single character' => ['a', null],
+            'leading underscores rejected' => ['__empty__', null],
+            'leading hyphen rejected' => ['-sms', null],
+            'slash rejected' => ['sms/wa', null],
+            'exclamation mark rejected' => ['sms!', null],
+            'embedded space rejected' => ['sms wa', null],
+            'embedded newline rejected' => ["sms\nwa", null],
+            'digits only rejected' => ['123', null],
+            'leading digit rejected' => ['1sms', null],
+            'over max length 33 chars rejected' => ['a' . str_repeat('b', 32), null],
+            'empty string rejected' => ['', null],
+            'whitespace only rejected' => ['   ', null],
+            'non-ASCII Cyrillic rejected' => ["\u{0442}\u{0435}\u{043B}\u{0435}\u{0433}\u{0440}\u{0430}\u{043C}", null],
+            'non-ASCII accented letter rejected' => ["sms\u{00E9}", null],
+            'non-string integer rejected' => [5, null],
+            'non-string array rejected' => [['sms'], null],
         ];
     }
 

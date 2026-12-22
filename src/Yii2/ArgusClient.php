@@ -219,7 +219,10 @@ class ArgusClient extends Component
      *  - phone_country_iso (string): ISO 3166-1 alpha-2 country of the phone
      *  - market_country_iso (string): optional ISO 3166-1 alpha-2 country of the business market/flow
      *    (strictly opt-in, never derived automatically; requires Argus engine >= v3.1.0)
-     *  - channel (string): sms | whatsapp | voice | email | web | mobile
+     *  - channel (string): OTP delivery channel — well-known channels are sms, whatsapp,
+     *    telegram, viber, voice, flashcall, push, rcs, email, line, zalo, wechat, kakaotalk,
+     *    or any custom lowercase slug matching ^[a-z][a-z0-9_-]{1,31}$ (e.g. vk, max, signal;
+     *    non-legacy channels require Argus engine >= v3.1.1)
      *  - account_id (string|int): your user identifier, hashed here
      *  - device_id (string): app or device identifier, hashed here
      *  - ip (string): client address; defaults to Yii::$app->request->userIP
