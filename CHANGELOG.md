@@ -7,6 +7,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Optional `context` (`array<string|int, mixed>`) parameter on `evaluateOtpSend()`,
+  `evaluateLoginAttempt()`, `evaluate()`, and `Yii2\ArgusClient` for universal lowercase
+  client dimensions (`attributes.context`, max 16 pairs). Locally casts integer keys,
+  ASCII-trims/lowercases, strips invalid or sensitive/PII entries with `\A...\z` anchoring
+  without logging key names, and omits empty `context`/`attributes` so JSON arrays never
+  leak as `[]`. Requires Argus engine `>= v3.2.0`.
+
 ## [2.1.0] - 2026-12-22
 
 ### Changed
