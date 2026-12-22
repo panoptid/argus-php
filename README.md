@@ -336,7 +336,7 @@ flow belongs to, separately from the destination phone country:
 $decision = $argus->evaluateOtpSend([
     'phone'              => $phone,        // E.164, e.g. '+4915123456789'
     'ip'                 => $clientIp,
-    'channel'            => 'sms',         // 'sms', 'whatsapp', 'voice', ...
+    'channel'            => 'sms',         // 'sms', 'whatsapp', 'telegram', 'voice', or any custom slug
     'market_country_iso' => $marketIso,    // e.g. 'ID' (the market/flow the user is registering in)
 ]);
 
@@ -508,7 +508,7 @@ the address:
 | `phone` | string | As typed. Normalized and hashed locally. |
 | `phone_country_iso` | string | ISO 3166-1 alpha-2, when you know it. Also used to read a national format. |
 | `market_country_iso` | string | Optional ISO 3166-1 alpha-2 country of the business market/flow (strictly opt-in; never derived from `defaultCountryIso` or the phone prefix). Setting `market_country_iso` requires Argus engine `>= v3.1.0`; older engines reject unknown fields with HTTP 422 and the client fails open (`http_422`), disabling protection until the engine is upgraded. |
-| `channel` | string | `sms`, `whatsapp`, `voice`, `email`, `web` or `mobile`. |
+| `channel` | string | OTP delivery channel. Well-known presets (`Client::CHANNELS`): `sms`, `whatsapp`, `telegram`, `viber`, `voice`, `flashcall`, `push`, `rcs`, `email`, `line`, `zalo`, `wechat`, `kakaotalk`. Any custom lowercase slug matching `^[a-z][a-z0-9_-]{1,31}$` (for example local messengers such as `vk`, `max`, `signal`) is also accepted (trimmed and ASCII-lowercased). Non-legacy channels require Argus engine `>= v3.1.1`; older engines reject them with HTTP 422 and the client fails open (`http_422`). |
 | `account_id` | string or int | Your user id or login. Hashed locally. |
 | `device_id` | string | App installation or device id. Hashed locally. |
 | `event_id` | string | Your correlation id. Generated when omitted. |
@@ -517,7 +517,7 @@ the address:
 | `attestation` | array | `['status' => 'pass'\|'fail'\|'none', 'provider' => 'app_attest'\|'play_integrity'\|'firebase_app_check'\|'custom', 'verified_at' => ...]` |
 | `occurred_at` | int | Unix time of the event. Defaults to now. |
 
-An optional value that is malformed (an unknown channel, a broken JA4 string, an
+An optional value that is malformed (an invalid channel slug, a broken JA4 string, an
 unknown attestation status) is left out of the request rather than allowed to fail
 it. An `event_id` or `idempotency_key` that is too long or contains control
 characters is replaced by its SHA-256, so the same input still maps to the same key.

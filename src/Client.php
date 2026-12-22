@@ -52,7 +52,26 @@ class Client
     public const OUTCOME_FRAUD_CONFIRMED = 'feedback.fraud_confirmed';
     public const OUTCOME_FALSE_POSITIVE = 'feedback.false_positive';
 
-    public const CHANNELS = ['sms', 'whatsapp', 'voice', 'email', 'web', 'mobile'];
+    /**
+     * Well-known OTP delivery channel presets. Any custom lowercase slug matching
+     * `^[a-z][a-z0-9_-]{1,31}$` (e.g. local messengers like `vk`, `max`, `signal`)
+     * is also accepted by evaluate*().
+     */
+    public const CHANNELS = [
+        'sms',
+        'whatsapp',
+        'telegram',
+        'viber',
+        'voice',
+        'flashcall',
+        'push',
+        'rcs',
+        'email',
+        'line',
+        'zalo',
+        'wechat',
+        'kakaotalk',
+    ];
     public const ATTESTATION_STATUSES = ['pass', 'fail', 'none'];
     public const ATTESTATION_PROVIDERS = ['app_attest', 'play_integrity', 'firebase_app_check', 'custom'];
 
@@ -70,6 +89,7 @@ class Client
     private const MAX_TOKEN_BYTES = 128;
     private const MAX_DEFERRED_EVENTS = 100;
     private const MAX_RETRY_AFTER_SECONDS = 300;
+    private const CHANNEL_PATTERN = '/\A[a-z][a-z0-9_-]{1,31}\z/';
     private const JA4_PATTERN = '/\A[tq][0-9a-z]{9}_[0-9a-f]{12}_[0-9a-f]{12}\z/';
     private const RFC3339_PATTERN =
         '/\A[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?([Zz]|[+-][0-9]{2}:[0-9]{2})\z/';
@@ -149,14 +169,17 @@ class Client
     /**
      * Asks Argus whether an OTP may be sent (event type "otp.send").
      *
-     * Call it before you send the SMS, WhatsApp message, call or e-mail.
+     * Call it before you send the SMS, WhatsApp, Telegram, voice call, push or e-mail OTP.
      *
      * @param array<string, mixed> $params
      *   - phone (string): the number as entered; normalized and hashed locally, never sent
      *   - phone_country_iso (string): ISO 3166-1 alpha-2 country of the phone, when known
      *   - market_country_iso (string): optional ISO 3166-1 alpha-2 country of the business market/flow
      *     (strictly opt-in, never derived automatically; requires Argus engine >= v3.1.0)
-     *   - channel (string): sms | whatsapp | voice | email | web | mobile
+     *   - channel (string): OTP delivery channel — well-known channels are sms, whatsapp,
+     *     telegram, viber, voice, flashcall, push, rcs, email, line, zalo, wechat, kakaotalk,
+     *     or any custom lowercase slug matching ^[a-z][a-z0-9_-]{1,31}$ (e.g. vk, max, signal;
+     *     non-legacy channels require Argus engine >= v3.1.1)
      *   - account_id (string|int): your user identifier; hashed locally
      *   - device_id (string): app installation or device identifier; hashed locally
      *   - ip (string): client IPv4 or IPv6 address (required unless an IP resolver is set)
@@ -648,7 +671,7 @@ class Client
         $channel = $params['channel'] ?? null;
         if (is_string($channel)) {
             $channel = EntityHasher::asciiLower(trim($channel));
-            if (in_array($channel, self::CHANNELS, true)) {
+            if (preg_match(self::CHANNEL_PATTERN, $channel) === 1) {
                 $attributes['channel'] = $channel;
             }
         }
