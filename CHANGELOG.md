@@ -7,6 +7,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-22
+
 ### Added
 
 - Optional `context` (`array<string|int, mixed>`) parameter on `evaluateOtpSend()`,
@@ -190,7 +192,8 @@ First public release of `panoptid/argus-php`.
 - Secrets are redacted from logs, `var_dump()` output and, on PHP 8.2 and later,
   stack traces (`#[\SensitiveParameter]`).
 
-[Unreleased]: https://github.com/panoptid/argus-php/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/panoptid/argus-php/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/panoptid/argus-php/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/panoptid/argus-php/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/panoptid/argus-php/compare/v1.2.0...v2.0.0
 [1.2.0]: https://github.com/panoptid/argus-php/compare/v1.1.0...v1.2.0
