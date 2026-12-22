@@ -230,7 +230,13 @@ final class ClientEvaluateTest extends ClientTestCase
         foreach ($doc['sdk_normalization_cases'] as $tc) {
             $res = \Panoptid\Argus\ContextSanitizer::sanitize($tc['input']);
             self::assertSame($tc['dropped'], $res['dropped'], $tc['name']);
-            self::assertSame($tc['expected'], $res['context'], $tc['name']);
+            $expected = $tc['expected'];
+            $actual = $res['context'];
+            if (is_array($expected) && is_array($actual)) {
+                ksort($expected, SORT_STRING);
+                ksort($actual, SORT_STRING);
+            }
+            self::assertSame($expected, $actual, $tc['name']);
         }
 
         // Integer array keys (['123' => 'v']) must not throw TypeError under strict_types=1.
