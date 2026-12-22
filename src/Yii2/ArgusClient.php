@@ -223,6 +223,10 @@ class ArgusClient extends Component
      *    telegram, viber, voice, flashcall, push, rcs, email, line, zalo, wechat, kakaotalk,
      *    or any custom lowercase slug matching ^[a-z][a-z0-9_-]{1,31}$ (e.g. vk, max, signal;
      *    non-legacy channels require Argus engine >= v3.1.1)
+     *  - context (array<string|int, mixed>): optional universal lowercase key/value dimensions
+     *    (attributes.context, max 16 pairs; e.g. brand, locale, flow, platform). Keys and values
+     *    are ASCII-trimmed and ASCII-lowercased locally; invalid or sensitive/PII entries are
+     *    omitted without failing the evaluation or logging key names. Requires Argus engine >= v3.2.0.
      *  - account_id (string|int): your user identifier, hashed here
      *  - device_id (string): app or device identifier, hashed here
      *  - ip (string): client address; defaults to Yii::$app->request->userIP

@@ -40,7 +40,7 @@ use Panoptid\Argus\Transport\TransportInterface;
  */
 class Client
 {
-    public const VERSION = '2.1.0';
+    public const VERSION = '2.2.0';
 
     public const EVENT_OTP_SEND = 'otp.send';
     public const EVENT_LOGIN_ATTEMPT = 'auth.login_attempt';
@@ -180,6 +180,10 @@ class Client
      *     telegram, viber, voice, flashcall, push, rcs, email, line, zalo, wechat, kakaotalk,
      *     or any custom lowercase slug matching ^[a-z][a-z0-9_-]{1,31}$ (e.g. vk, max, signal;
      *     non-legacy channels require Argus engine >= v3.1.1)
+     *   - context (array<string|int, mixed>): optional universal lowercase key/value dimensions
+     *     (attributes.context, max 16 pairs; e.g. brand, locale, flow, platform). Keys and values
+     *     are ASCII-trimmed and ASCII-lowercased locally; invalid or sensitive/PII entries are
+     *     omitted without failing the evaluation or logging key names. Requires Argus engine >= v3.2.0.
      *   - account_id (string|int): your user identifier; hashed locally
      *   - device_id (string): app installation or device identifier; hashed locally
      *   - ip (string): client IPv4 or IPv6 address (required unless an IP resolver is set)
@@ -673,6 +677,25 @@ class Client
             $channel = EntityHasher::asciiLower(trim($channel));
             if (preg_match(self::CHANNEL_PATTERN, $channel) === 1) {
                 $attributes['channel'] = $channel;
+            }
+        }
+
+        if (array_key_exists('context', $params)) {
+            $sanitized = ContextSanitizer::sanitize($params['context']);
+            if ($sanitized['context'] !== null) {
+                $attributes['context'] = $sanitized['context'];
+            }
+            if ($sanitized['invalidContainer'] || $sanitized['dropped'] > 0) {
+                $this->logger->warning(
+                    $sanitized['invalidContainer']
+                        ? 'Argus /v1/evaluate: context must be an array; omitted'
+                        : 'Argus /v1/evaluate: invalid or sensitive context entries omitted',
+                    [
+                        'operation' => 'evaluate',
+                        'event_type' => $eventType,
+                        'dropped' => $sanitized['dropped'],
+                    ]
+                );
             }
         }
 

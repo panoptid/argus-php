@@ -200,6 +200,24 @@ final class ArgusClientTest extends TestCase
         }
     }
 
+    public function testContextPassesThroughAndIsSanitized(): void
+    {
+        $this->transport->queue(FakeTransport::decision());
+        $result = $this->argus()->evaluateOtpSend([
+            'ip' => '203.0.113.10',
+            'context' => [
+                'Brand' => 'Acme',
+                'sms_code' => '482910',
+                'flow' => 'signup',
+            ],
+        ]);
+        self::assertSame('allow', $result['decision']);
+        self::assertSame(
+            ['context' => ['brand' => 'acme', 'flow' => 'signup']],
+            $this->transport->lastJson()['attributes']
+        );
+    }
+
     /**
      * @dataProvider invalidConfigurations
      *

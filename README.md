@@ -357,6 +357,24 @@ destination phone country and break down conversion and savings by `(market, cha
 > HTTP 422 and the SDK fails open (`http_422`), disabling protection until the engine
 > is upgraded.
 
+### Additional context (`context`)
+
+For universal lowercase client dimensions (for example `brand`, `locale`, `flow`, or
+`platform`), pass `'context'` (max 16 pairs; requires Argus engine `>= v3.2.0`):
+
+```php
+$decision = $argus->evaluateOtpSend([
+    'phone'   => $phone,
+    'ip'      => $clientIp,
+    'channel' => 'sms',
+    'context' => ['brand' => 'acme', 'locale' => 'en-us', 'flow' => 'signup'],
+]);
+```
+
+Keys and values are ASCII-trimmed and ASCII-lowercased locally (numeric array keys are
+cast safely); invalid or sensitive/PII entries are omitted fail-open without logging
+key names.
+
 ## Configuration
 
 Options are passed as the third argument of `Config`, as properties of the Yii2

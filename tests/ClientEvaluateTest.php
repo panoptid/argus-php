@@ -205,6 +205,80 @@ final class ClientEvaluateTest extends ClientTestCase
         }
     }
 
+    public function testContextSharedVectorsAndWireBehavior(): void
+    {
+        $raw = (string) file_get_contents(__DIR__ . '/fixtures/context_cases.json');
+        /** @var array<string, mixed> $doc */
+        $doc = json_decode($raw, true);
+        self::assertSame(1, $doc['schema_version']);
+
+        foreach ($doc['valid_pairs'] as $tc) {
+            $res = \Panoptid\Argus\ContextSanitizer::sanitize([$tc['key'] => $tc['value']]);
+            self::assertSame(0, $res['dropped'], $tc['key'] . '=' . $tc['value']);
+            self::assertSame([$tc['key'] => $tc['value']], $res['context']);
+        }
+        foreach ($doc['hard_wire_errors'] as $tc) {
+            $rawOk = \Panoptid\Argus\ContextSanitizer::isValidKey($tc['key'])
+                && \Panoptid\Argus\ContextSanitizer::isValidValue($tc['value']);
+            self::assertFalse($rawOk, $tc['name']);
+        }
+        foreach ($doc['soft_scrub_rejected'] as $tc) {
+            $res = \Panoptid\Argus\ContextSanitizer::sanitize([$tc['key'] => $tc['value'], 'brand' => 'acme']);
+            self::assertSame(1, $res['dropped'], $tc['name']);
+            self::assertSame(['brand' => 'acme'], $res['context'], $tc['name']);
+        }
+        foreach ($doc['sdk_normalization_cases'] as $tc) {
+            $res = \Panoptid\Argus\ContextSanitizer::sanitize($tc['input']);
+            self::assertSame($tc['dropped'], $res['dropped'], $tc['name']);
+            $expected = $tc['expected'];
+            $actual = $res['context'];
+            if (is_array($expected) && is_array($actual)) {
+                ksort($expected, SORT_STRING);
+                ksort($actual, SORT_STRING);
+            }
+            self::assertSame($expected, $actual, $tc['name']);
+        }
+
+        // Integer array keys (['123' => 'v']) must not throw TypeError under strict_types=1.
+        $intKey = \Panoptid\Argus\ContextSanitizer::sanitize(['123' => 'v', 'brand' => 'acme']);
+        self::assertSame(['brand' => 'acme'], $intKey['context']);
+        self::assertSame(1, $intKey['dropped']);
+
+        // Wire test: sanitized context is sent, rejected key names are never logged, empty context omitted.
+        $this->transport->queue(FakeTransport::decision());
+        $this->client()->evaluateOtpSend([
+            'ip' => self::IP,
+            'context' => ['Brand' => 'Acme', 'secret_custom_key' => 'arg_live_12345678'],
+        ]);
+        $sent = $this->transport->lastJson();
+        self::assertSame(['context' => ['brand' => 'acme']], $sent['attributes']);
+        $logged = json_encode($this->logger->records);
+        self::assertIsString($logged);
+        self::assertStringNotContainsString('secret_custom_key', $logged);
+        self::assertStringNotContainsString('arg_live_12345678', $logged);
+
+        $this->transport->queue(FakeTransport::decision());
+        $this->client()->evaluateOtpSend([
+            'ip' => self::IP,
+            'context' => ['sms_code' => '482910'],
+        ]);
+        self::assertArrayNotHasKey('attributes', $this->transport->lastJson());
+
+        $this->transport->queue(FakeTransport::decision());
+        $this->client()->evaluateOtpSend([
+            'ip' => self::IP,
+            'context' => [],
+        ]);
+        self::assertArrayNotHasKey('attributes', $this->transport->lastJson());
+
+        $this->transport->queue(FakeTransport::decision());
+        $this->client()->evaluateOtpSend([
+            'ip' => self::IP,
+            'context' => 'not-an-array',
+        ]);
+        self::assertArrayNotHasKey('attributes', $this->transport->lastJson());
+    }
+
     /**
      * @dataProvider phoneCases
      *
