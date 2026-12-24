@@ -527,10 +527,11 @@ the address:
 | `phone_country_iso` | string | ISO 3166-1 alpha-2, when you know it. Also used to read a national format. |
 | `market_country_iso` | string | Optional ISO 3166-1 alpha-2 country of the business market/flow (strictly opt-in; never derived from `defaultCountryIso` or the phone prefix). Setting `market_country_iso` requires Argus engine `>= v3.1.0`; older engines reject unknown fields with HTTP 422 and the client fails open (`http_422`), disabling protection until the engine is upgraded. |
 | `channel` | string | OTP delivery channel. Well-known presets (`Client::CHANNELS`): `sms`, `whatsapp`, `telegram`, `viber`, `voice`, `flashcall`, `push`, `rcs`, `email`, `line`, `zalo`, `wechat`, `kakaotalk`. Any custom lowercase slug matching `^[a-z][a-z0-9_-]{1,31}$` (for example local messengers such as `vk`, `max`, `signal`) is also accepted (trimmed and ASCII-lowercased). Non-legacy channels require Argus engine `>= v3.1.1`; older engines reject them with HTTP 422 and the client fails open (`http_422`). |
+| `context` | array | Optional universal lowercase client dimensions (up to 16 key/value pairs, e.g. `['brand' => 'acme', 'flow' => 'signup']`). Trimmed and ASCII-lowercased locally; invalid or sensitive/PII entries are omitted fail-open. Requires Argus engine `>= v3.2.0`. |
 | `account_id` | string or int | Your user id or login. Hashed locally. |
 | `device_id` | string | App installation or device id. Hashed locally. |
 | `event_id` | string | Your correlation id. Generated when omitted. |
-| `idempotency_key` | string | A retry with the same key returns the same decision. |
+| `idempotency_key` | string | Reusing a key within 60 s returns the same decision when the payload matches. Reuse a key **only** for network retries of the exact same attempt — generate a fresh key for every new user click, resend, or cascade step (reusing a key with different attributes returns HTTP `409 Conflict` and fails open). |
 | `ja4` | string | TLS JA4 fingerprint from your edge proxy. |
 | `attestation` | array | `['status' => 'pass'\|'fail'\|'none', 'provider' => 'app_attest'\|'play_integrity'\|'firebase_app_check'\|'custom', 'verified_at' => ...]` |
 | `occurred_at` | int | Unix time of the event. Defaults to now. |
@@ -602,6 +603,7 @@ What leaves your server in an evaluation:
 | `attributes.phone_prefix` | `+` and the first 5 digits (configurable, 2 to 7), and never more than all but the last four digits of the number: `+6831234` sends `+683`. Omitted when fewer than two digits would remain. Argus rejects 8 or more as personal data. |
 | `attributes.phone_country_iso` | two-letter country, derived from the number; the `phone_country_iso` you pass is used only when the number does not resolve to a country |
 | `attributes.market_country_iso` | optional two-letter country of the business market/flow when explicitly passed (never derived automatically; requires Argus engine `>= v3.1.0`) |
+| `attributes.context` | optional universal lowercase client dimensions (up to 16 pairs, sanitized locally; requires Argus engine `>= v3.2.0`) |
 | `attributes.channel`, `ip`, `signals.*` | as passed |
 
 The phone number, the account id and the device id themselves are never sent and
@@ -626,7 +628,7 @@ with an account hash of the same digits.
 
 Trimming removes space, tab, line feed, carriage return, NUL and vertical tab.
 
-The vectors shared by the PHP, Go and .NET SDKs, for the secret
+The vectors shared by the PHP, Go, .NET and TypeScript SDKs, for the secret
 `argus-example-hmac-secret-change-me` and the key version `v1`:
 
 | `kind` | Input | Hash |
