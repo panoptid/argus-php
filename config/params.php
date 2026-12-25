@@ -32,6 +32,8 @@ return [
         'breakerFailureThreshold' => null,      // ARGUS_BREAKER_FAILURE_THRESHOLD, default 5
         'breakerOpenSeconds' => null,           // ARGUS_BREAKER_OPEN_SECONDS, default 15
         'breakerMisconfigOpenSeconds' => null,  // ARGUS_BREAKER_MISCONFIG_OPEN_SECONDS, default 60
+        'breakerMisconfigurationThreshold' => null, // ARGUS_BREAKER_MISCONFIGURATION_THRESHOLD, default 2
+        'breakerMaxRetryAfter' => null,         // ARGUS_BREAKER_MAX_RETRY_AFTER, default 30 (1..300)
 
         'deferEvents' => null,                  // ARGUS_DEFER_EVENTS, default false
         'idempotencyKeyPrefix' => null,         // ARGUS_IDEMPOTENCY_KEY_PREFIX, default ''

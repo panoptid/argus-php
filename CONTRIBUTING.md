@@ -70,16 +70,17 @@ so a violation fails the build.
 ## Updating the phone prefix tables
 
 `src/Phone/DialCodeMap.php` and `tests/fixtures/dial_code_tables.json` are generated
-from the country tables of the Argus server, so that both sides resolve a country from
-a prefix identically. Do not edit them by hand. With a checkout of the server source:
+from the canonical E.164 dial-code fixture (`dial_codes.json`) published with the
+Argus API contract, so that both sides resolve a country from a prefix identically.
+Do not edit them by hand. With a copy of `dial_codes.json`:
 
 ```bash
-php tools/sync-dial-code-map.php path/to/phone_country.go
+php tools/sync-dial-code-map.php path/to/dial_codes.json
 composer test
 ```
 
-`tests/fixtures/phone_country_cases.json` mirrors the server's own test cases; update
-it together with the tables.
+`tests/fixtures/phone_country_cases.json` mirrors the shared contract test cases;
+update it together with the tables.
 
 ## Changing the hashing or normalization rules
 

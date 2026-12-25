@@ -7,8 +7,9 @@ namespace Panoptid\Argus\CircuitBreaker;
 /**
  * Small integer key-value store that carries circuit breaker state between requests.
  *
- * Keys contain only the characters A-Z, a-z, 0-9, "_" and "." and are at most 64
- * characters long, so they are valid in every PSR-16 cache.
+ * Keys contain only the characters A-Z, a-z, 0-9, "_" and "." (no PSR-16 reserved
+ * characters "{}()/\@:") and are at most 64 characters long, so they are valid in
+ * every PSR-16 cache.
  *
  * Implementations should not throw. The circuit breaker treats any failure of the
  * store as "no state" and keeps the protected call path working.

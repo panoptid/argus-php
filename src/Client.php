@@ -88,7 +88,6 @@ class Client
 
     private const MAX_TOKEN_BYTES = 128;
     private const MAX_DEFERRED_EVENTS = 100;
-    private const MAX_RETRY_AFTER_SECONDS = 300;
     private const CHANNEL_PATTERN = '/\A[a-z][a-z0-9_-]{1,31}\z/';
     private const JA4_PATTERN = '/\A[tq][0-9a-z]{9}_[0-9a-f]{12}_[0-9a-f]{12}\z/';
     private const RFC3339_PATTERN =
@@ -98,7 +97,10 @@ class Client
 
     private TransportInterface $transport;
 
-    private CircuitBreaker $breaker;
+    /**
+     * @var array{evaluate: CircuitBreaker, events: CircuitBreaker, netintel: CircuitBreaker}
+     */
+    private array $breakers;
 
     private LoggerAdapter $logger;
 
@@ -140,15 +142,11 @@ class Client
         if ($stateStore === null) {
             $stateStore = ApcuStateStore::isAvailable() ? new ApcuStateStore() : new InMemoryStateStore();
         }
-        $this->breaker = new CircuitBreaker(
-            $stateStore,
-            $config->getBaseUrl(),
-            $config->getBreakerFailureThreshold(),
-            $config->getBreakerOpenSeconds(),
-            $this->logger,
-            null,
-            $config->getApiKey()
-        );
+        $this->breakers = [
+            CircuitBreaker::ROUTE_EVALUATE => $this->createBreaker($stateStore, $config, CircuitBreaker::ROUTE_EVALUATE),
+            CircuitBreaker::ROUTE_EVENTS => $this->createBreaker($stateStore, $config, CircuitBreaker::ROUTE_EVENTS),
+            CircuitBreaker::ROUTE_NETINTEL => $this->createBreaker($stateStore, $config, CircuitBreaker::ROUTE_NETINTEL),
+        ];
 
         $this->phoneNormalizer = $phoneNormalizer ?? new DefaultPhoneNormalizer();
         if ($config->getHmacSecret() !== '') {
@@ -309,7 +307,8 @@ class Client
 
                 return null;
             }
-            if ($this->breaker->isOpen()) {
+            $breaker = $this->getCircuitBreaker(CircuitBreaker::ROUTE_NETINTEL);
+            if ($breaker->isOpen()) {
                 return null;
             }
 
@@ -325,12 +324,12 @@ class Client
 
             $body = $response->getDecodedBody();
             if ($response->getStatusCode() === 200 && is_array($body) && is_string($body['ip'] ?? null)) {
-                $this->breaker->recordSuccess();
+                $breaker->recordSuccess();
 
                 return NetIntel::fromResponse($body);
             }
 
-            $this->handleFailure('netintel', 'Argus /v1/netintel failed:', $response);
+            $this->handleFailure(CircuitBreaker::ROUTE_NETINTEL, 'Argus /v1/netintel failed:', $response);
 
             return null;
         } catch (\Throwable $e) {
@@ -498,9 +497,21 @@ class Client
         return $this->config;
     }
 
-    public function getCircuitBreaker(): CircuitBreaker
+    /**
+     * Returns the circuit breaker for the given route ("evaluate", "events" or "netintel").
+     *
+     * Defaults to the "evaluate" route when omitted.
+     */
+    public function getCircuitBreaker(string $route = CircuitBreaker::ROUTE_EVALUATE): CircuitBreaker
     {
-        return $this->breaker;
+        if ($route === CircuitBreaker::ROUTE_EVENTS) {
+            return $this->breakers[CircuitBreaker::ROUTE_EVENTS];
+        }
+        if ($route === CircuitBreaker::ROUTE_NETINTEL) {
+            return $this->breakers[CircuitBreaker::ROUTE_NETINTEL];
+        }
+
+        return $this->breakers[CircuitBreaker::ROUTE_EVALUATE];
     }
 
     /**
@@ -521,9 +532,24 @@ class Client
             'version' => self::VERSION,
             'config' => $this->config->toArray(),
             'transport' => get_class($this->transport),
-            'breakerNamespace' => $this->breaker->getNamespace(),
+            'breakerNamespace' => $this->getCircuitBreaker()->getNamespace(),
             'deferredEvents' => count($this->deferred),
         ];
+    }
+
+    private function createBreaker(StateStoreInterface $stateStore, Config $config, string $route): CircuitBreaker
+    {
+        return new CircuitBreaker(
+            $stateStore,
+            $config->getBaseUrl(),
+            $config->getBreakerFailureThreshold(),
+            $config->getBreakerOpenSeconds(),
+            $this->logger,
+            null,
+            $config->getApiKey(),
+            $route,
+            $config->getBreakerMisconfigurationThreshold()
+        );
     }
 
     /**
@@ -545,7 +571,8 @@ class Client
 
             return Decision::failOpen(Decision::REASON_INVALID_EVENT_TYPE);
         }
-        if ($this->breaker->isOpen()) {
+        $breaker = $this->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE);
+        if ($breaker->isOpen()) {
             return Decision::failOpen(Decision::REASON_BREAKER_OPEN);
         }
 
@@ -583,12 +610,12 @@ class Client
         if ($response->getStatusCode() === 200) {
             $body = $response->getDecodedBody();
             if (is_array($body) && is_string($body['decision'] ?? null)) {
-                $this->breaker->recordSuccess();
+                $breaker->recordSuccess();
 
                 return Decision::fromResponse($body);
             }
 
-            $this->breaker->recordFailure();
+            $breaker->recordFailure();
             $this->logger->warning(
                 sprintf('Argus /v1/evaluate fail-open: type=%s http=200 err=response is not a decision', $eventType),
                 ['operation' => 'evaluate', 'event_type' => $eventType, 'http_status' => 200]
@@ -598,7 +625,7 @@ class Client
         }
 
         $reason = $this->handleFailure(
-            'evaluate',
+            CircuitBreaker::ROUTE_EVALUATE,
             sprintf('Argus /v1/evaluate fail-open: type=%s', $eventType),
             $response
         );
@@ -795,7 +822,8 @@ class Client
      */
     private function sendOutcome(string $eventType, array $payload): EventOutcomeResult
     {
-        if ($this->breaker->isOpen()) {
+        $breaker = $this->getCircuitBreaker(CircuitBreaker::ROUTE_EVENTS);
+        if ($breaker->isOpen()) {
             return EventOutcomeResult::skipped(EventOutcomeResult::REASON_BREAKER_OPEN);
         }
 
@@ -809,14 +837,14 @@ class Client
         $response = $this->send('POST', '/v1/events', $headers, $json, $this->config->getEventsTimeoutMs());
 
         if ($response->getStatusCode() === 202) {
-            $this->breaker->recordSuccess();
+            $breaker->recordSuccess();
             $body = $response->getDecodedBody();
 
             return EventOutcomeResult::accepted(is_array($body) && ($body['deduplicated'] ?? false) === true);
         }
 
         $reason = $this->handleFailure(
-            'events',
+            CircuitBreaker::ROUTE_EVENTS,
             sprintf('Argus /v1/events failed: type=%s', $eventType),
             $response
         );
@@ -860,6 +888,7 @@ class Client
      */
     private function handleFailure(string $operation, string $summary, Response $response): string
     {
+        $breaker = $this->getCircuitBreaker($operation);
         $status = $response->getStatusCode();
         $detail = self::describe($response);
         $message = sprintf('%s http=%d err=%s', $summary, $status, $detail);
@@ -867,30 +896,41 @@ class Client
 
         if (in_array($status, [401, 403, 404], true)) {
             $seconds = $this->config->getBreakerMisconfigOpenSeconds();
-            $this->breaker->open($seconds);
-            $this->logger->error(
-                sprintf(
-                    '%s -- Argus rejected the request with HTTP %d: check baseUrl and apiKey. '
-                    . 'Every call fails open until this is fixed; next attempt in %d s.',
-                    $message,
-                    $status,
-                    $seconds
-                ),
-                $context
-            );
+            $opened = $breaker->recordMisconfiguration($seconds);
+            if ($opened) {
+                $this->logger->error(
+                    sprintf(
+                        '%s -- Argus rejected the request with HTTP %d: check baseUrl and apiKey. '
+                        . 'Every call on this route fails open until this is fixed; next attempt in %d s.',
+                        $message,
+                        $status,
+                        $seconds
+                    ),
+                    $context
+                );
+            } else {
+                $this->logger->error(
+                    sprintf(
+                        '%s -- Argus rejected the request with HTTP %d: check baseUrl and apiKey.',
+                        $message,
+                        $status
+                    ),
+                    $context
+                );
+            }
 
             return 'http_' . $status;
         }
 
         if ($status === 429) {
-            $this->breaker->open(self::retryAfterSeconds($response));
+            $breaker->open($this->retryAfterSeconds($response));
             $this->logger->warning($message, $context);
 
             return Decision::REASON_RATE_LIMITED;
         }
 
         if ($status === 0 || $status >= 500 || $status < 400) {
-            $this->breaker->recordFailure();
+            $breaker->recordFailure();
             $this->logger->warning($message, $context);
 
             return $status === 0 ? Decision::REASON_TRANSPORT_ERROR : 'http_' . $status;
@@ -898,7 +938,7 @@ class Client
 
         // Any other 4xx: Argus is healthy and refused this particular request, which
         // points at an integration problem worth an error record.
-        $this->breaker->recordSuccess();
+        $breaker->recordSuccess();
         if (strpos($detail, 'occurred_at:out_of_range') !== false) {
             $message .= ' -- the clock of this host differs from the Argus clock by more than the allowed'
                 . ' window; synchronise it (NTP) and run argus-doctor';
@@ -941,7 +981,7 @@ class Client
         return implode(' ', $parts);
     }
 
-    private static function retryAfterSeconds(Response $response): int
+    private function retryAfterSeconds(Response $response): int
     {
         $seconds = 1;
         $value = $response->getHeader('Retry-After');
@@ -959,7 +999,7 @@ class Client
             }
         }
 
-        return max(1, min($seconds, self::MAX_RETRY_AFTER_SECONDS));
+        return max(1, min($seconds, $this->config->getBreakerMaxRetryAfter()));
     }
 
     /**

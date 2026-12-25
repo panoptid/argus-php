@@ -7,21 +7,24 @@ namespace Panoptid\Argus\CircuitBreaker;
 use Panoptid\Argus\Log\LoggerAdapter;
 
 /**
- * Fail-open circuit breaker shared by /v1/evaluate, /v1/events and /v1/netintel.
+ * Fail-open circuit breaker, isolated per Argus route ("evaluate", "events", "netintel").
  *
- * While the breaker is open the client skips the network entirely and answers
- * "allow", so an Argus outage costs your users nothing but the first few timeouts.
+ * While a route's breaker is open the client skips the network for that route and
+ * answers "allow" (or skips / returns null), so an outage on one route never blocks
+ * users or trips another route.
  *
  *  - It opens after `failureThreshold` consecutive transport errors or 5xx responses.
- *  - It opens at once on a configuration error (401, 403, 404) and on 429, for as
- *    long as the caller asks.
+ *  - It opens after `misconfigurationThreshold` consecutive configuration errors
+ *    (401, 403, 404), and immediately on 429 for as long as the caller asks.
  *  - When the open period ends, the first failure opens it again immediately; a
- *    success closes it for good.
+ *    success closes it for good and clears both failure counters.
  *
- * State is namespaced by the SHA-256 of the base URL and the API key, the same digest
- * as the Go and .NET SDKs use, so two endpoints or two API keys sharing one cache
- * (staging and production, two applications, a key rotation) never influence each
- * other. A failing store is treated as "closed" and never propagates an exception.
+ * State is namespaced by the SHA-256 of the base URL and the API key (the same digest
+ * the Go and .NET SDKs use) plus the optional route segment, using dot-separated keys
+ * (`argus.cb.<namespace>.<route>.fails`, `.open`, `.misconfig`) that contain only
+ * `[A-Za-z0-9_.]` and zero PSR-16 reserved characters. Two endpoints, two API keys, or
+ * two routes sharing one cache never influence each other. A failing store is treated
+ * as "closed" and never propagates an exception.
  *
  * The store is trusted no further than MAX_OPEN_SECONDS: an "open until" value further
  * in the future (a clock that jumped back, a corrupt or foreign cache entry) is cut
@@ -29,6 +32,10 @@ use Panoptid\Argus\Log\LoggerAdapter;
  */
 final class CircuitBreaker
 {
+    public const ROUTE_EVALUATE = 'evaluate';
+    public const ROUTE_EVENTS = 'events';
+    public const ROUTE_NETINTEL = 'netintel';
+
     /**
      * Lifetime of the consecutive failure counter.
      */
@@ -50,9 +57,13 @@ final class CircuitBreaker
 
     private string $namespace;
 
+    private string $route;
+
     private int $failureThreshold;
 
     private int $openSeconds;
+
+    private int $misconfigurationThreshold;
 
     private LoggerAdapter $logger;
 
@@ -66,6 +77,9 @@ final class CircuitBreaker
      * @param callable|null $clock Returns the current Unix time; for tests.
      * @param string $apiKey API key of the client. Only its digest, mixed with the base URL,
      *                       is kept, as the namespace of the cache keys.
+     * @param string $route Optional route segment ("evaluate", "events", "netintel") to isolate
+     *                      breaker state per route using PSR-16-safe dot-separated keys.
+     * @param int $misconfigurationThreshold Consecutive 401/403/404 responses needed to open the breaker.
      */
     public function __construct(
         StateStoreInterface $store,
@@ -75,12 +89,16 @@ final class CircuitBreaker
         ?LoggerAdapter $logger = null,
         ?callable $clock = null,
         #[\SensitiveParameter]
-        string $apiKey = ''
+        string $apiKey = '',
+        string $route = '',
+        int $misconfigurationThreshold = 2
     ) {
         $this->store = $store;
         $this->namespace = self::namespaceFor($baseUrl, $apiKey);
+        $this->route = self::normalizeRoute($route);
         $this->failureThreshold = max(1, $failureThreshold);
         $this->openSeconds = self::clampSeconds($openSeconds);
+        $this->misconfigurationThreshold = max(1, $misconfigurationThreshold);
         $this->logger = $logger ?? new LoggerAdapter();
         $this->clock = $clock;
     }
@@ -105,14 +123,27 @@ final class CircuitBreaker
         return $this->namespace;
     }
 
+    /**
+     * Route segment isolated by this breaker ("evaluate", "events", "netintel"), or "" when un-scoped.
+     */
+    public function getRoute(): string
+    {
+        return $this->route;
+    }
+
     public function getFailuresKey(): string
     {
-        return self::KEY_PREFIX . $this->namespace . '.fails';
+        return $this->keyPrefix() . '.fails';
     }
 
     public function getOpenUntilKey(): string
     {
-        return self::KEY_PREFIX . $this->namespace . '.open';
+        return $this->keyPrefix() . '.open';
+    }
+
+    public function getMisconfigKey(): string
+    {
+        return $this->keyPrefix() . '.misconfig';
     }
 
     public function isOpen(): bool
@@ -143,12 +174,13 @@ final class CircuitBreaker
     }
 
     /**
-     * Records a healthy response and resets the consecutive failure counter.
+     * Records a healthy response and resets the consecutive failure counters.
      */
     public function recordSuccess(): void
     {
         try {
             $this->store->delete($this->getFailuresKey());
+            $this->store->delete($this->getMisconfigKey());
         } catch (\Throwable $e) {
             // A failing store must not affect the caller.
         }
@@ -169,18 +201,59 @@ final class CircuitBreaker
                     // The store did not keep the state (cache outage, NullStateStore).
                     return false;
                 }
+                $context = ['operation' => 'breaker', 'namespace' => $this->namespace];
+                if ($this->route !== '') {
+                    $context['route'] = $this->route;
+                }
                 $this->logger->warning(
                     sprintf(
                         'Argus circuit breaker opened for %d s after %d consecutive failure(s); failing open.',
                         $this->openSeconds,
                         $failures
                     ),
-                    ['operation' => 'breaker', 'namespace' => $this->namespace]
+                    $context
                 );
 
                 return true;
             }
             $this->store->set($this->getFailuresKey(), $failures, self::FAILURE_WINDOW_SECONDS);
+        } catch (\Throwable $e) {
+            // A failing store must not affect the caller.
+        }
+
+        return false;
+    }
+
+    /**
+     * Records a configuration error (401, 403 or 404).
+     *
+     * Opens the breaker for $openSeconds once misconfigurationThreshold consecutive
+     * errors occur within FAILURE_WINDOW_SECONDS (or immediately on a half-open probe
+     * after a previous misconfiguration open period).
+     *
+     * @return bool True when this error opened the breaker.
+     */
+    public function recordMisconfiguration(int $openSeconds): bool
+    {
+        try {
+            $count = ($this->store->get($this->getMisconfigKey()) ?? 0) + 1;
+            if ($count >= $this->misconfigurationThreshold) {
+                $seconds = self::clampSeconds($openSeconds);
+                $this->open($seconds);
+                if (!$this->isOpen()) {
+                    // The store did not keep the state (cache outage, NullStateStore).
+                    return false;
+                }
+                // Half-open: once the period ends, a single 401/403/404 opens it again.
+                $this->store->set(
+                    $this->getMisconfigKey(),
+                    $this->misconfigurationThreshold - 1,
+                    $seconds + self::FAILURE_WINDOW_SECONDS
+                );
+
+                return true;
+            }
+            $this->store->set($this->getMisconfigKey(), $count, self::FAILURE_WINDOW_SECONDS);
         } catch (\Throwable $e) {
             // A failing store must not affect the caller.
         }
@@ -222,9 +295,32 @@ final class CircuitBreaker
         try {
             $this->store->delete($this->getOpenUntilKey());
             $this->store->delete($this->getFailuresKey());
+            $this->store->delete($this->getMisconfigKey());
         } catch (\Throwable $e) {
             // A failing store must not affect the caller.
         }
+    }
+
+    private function keyPrefix(): string
+    {
+        return self::KEY_PREFIX . $this->namespace . ($this->route !== '' ? '.' . $this->route : '');
+    }
+
+    private static function normalizeRoute(string $route): string
+    {
+        if ($route === '') {
+            return '';
+        }
+        $sanitized = preg_replace('/[^A-Za-z0-9_]/', '_', $route);
+        if (!is_string($sanitized)) {
+            return '';
+        }
+        $sanitized = trim($sanitized, '_');
+        if ($sanitized === '') {
+            return '';
+        }
+
+        return substr($sanitized, 0, 16);
     }
 
     /**

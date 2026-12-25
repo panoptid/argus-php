@@ -287,12 +287,19 @@ final class CurlTransportTest extends TestCase
         self::assertNotNull($result, $logger->all());
         self::assertSame('2001:db8::1', $result->getIp());
 
-        // The fixture has no /v1/evaluate route: a 404 must fail open, loudly, and open the breaker.
-        $decision = $client->evaluateOtpSend(['phone' => '+6281200000123', 'ip' => '203.0.113.7']);
-        self::assertTrue($decision->isAllow());
-        self::assertSame('http_404', $decision->getFailOpenReason());
+        // The fixture has no /v1/evaluate route: two consecutive 404s must fail open, loudly,
+        // and open the evaluate route's breaker (without tripping netintel).
+        $first = $client->evaluateOtpSend(['phone' => '+6281200000123', 'ip' => '203.0.113.7']);
+        self::assertTrue($first->isAllow());
+        self::assertSame('http_404', $first->getFailOpenReason());
+        self::assertFalse($client->getCircuitBreaker()->isOpen());
+
+        $second = $client->evaluateOtpSend(['phone' => '+6281200000123', 'ip' => '203.0.113.7']);
+        self::assertTrue($second->isAllow());
+        self::assertSame('http_404', $second->getFailOpenReason());
         self::assertTrue($client->getCircuitBreaker()->isOpen());
-        self::assertCount(1, $logger->messages('error'));
+        self::assertCount(2, $logger->messages('error'));
+        self::assertNotNull($client->netIntel('2001:db8::1'), 'netintel route stays isolated from evaluate breaker');
     }
 
     public function testLoopbackEndpointNeverGoesThroughAProxyFromTheEnvironment(): void

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Panoptid\Argus\Tests;
 
+use Panoptid\Argus\CircuitBreaker\CircuitBreaker;
 use Panoptid\Argus\Client;
 use Panoptid\Argus\Config;
 use Panoptid\Argus\Dto\NetIntel;
@@ -173,10 +174,11 @@ final class ClientNetIntelTest extends ClientTestCase
     public function testNetIntelFailuresReturnNull($response, bool $breakerOpens, ?string $expectedLevel): void
     {
         $this->transport->queue($response);
-        $client = $this->client(['breakerFailureThreshold' => 1]);
+        $client = $this->client(['breakerFailureThreshold' => 1, 'breakerMisconfigurationThreshold' => 1]);
 
         self::assertNull($client->netIntel('8.8.8.8'));
-        self::assertSame($breakerOpens, $client->getCircuitBreaker()->isOpen());
+        self::assertSame($breakerOpens, $client->getCircuitBreaker(CircuitBreaker::ROUTE_NETINTEL)->isOpen());
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen(), 'netintel failures never open evaluate breaker');
         if ($expectedLevel !== null) {
             self::assertStringContainsString(
                 'Argus /v1/netintel failed:',
@@ -202,12 +204,69 @@ final class ClientNetIntelTest extends ClientTestCase
         ];
     }
 
+    /**
+     * @dataProvider isolatedNetIntelFailureResponses
+     *
+     * @param list<Response> $responses
+     */
+    public function testNetIntelFailuresNeverOpenOrResetEvaluateBreaker(array $responses): void
+    {
+        $client = $this->client(['breakerFailureThreshold' => 2]);
+
+        // Seed one failure on evaluate, then trip netintel, then fail evaluate once more:
+        // netintel must neither open nor reset evaluate's failure streak.
+        $this->transport->queue(FakeTransport::problem(503, 'Service Unavailable'));
+        $client->evaluateOtpSend(['ip' => self::IP]);
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen());
+
+        foreach ($responses as $response) {
+            $this->transport->queue($response);
+            self::assertNull($client->netIntel('8.8.8.8'));
+        }
+
+        self::assertTrue($client->getCircuitBreaker(CircuitBreaker::ROUTE_NETINTEL)->isOpen());
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen());
+
+        $this->transport->queue(FakeTransport::problem(503, 'Service Unavailable'));
+        $client->evaluateOtpSend(['ip' => self::IP]);
+        self::assertTrue($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen());
+    }
+
+    /**
+     * @return array<string, array{0: list<Response>}>
+     */
+    public static function isolatedNetIntelFailureResponses(): array
+    {
+        return [
+            'HTTP 429 on netintel' => [[FakeTransport::problem(429, 'Too Many Requests', [], ['Retry-After' => '25'])]],
+            'HTTP 503 on netintel' => [[FakeTransport::problem(503, 'Service Unavailable'), FakeTransport::problem(503, 'Service Unavailable')]],
+            'HTTP 404 on netintel' => [[FakeTransport::problem(404, 'Not Found'), FakeTransport::problem(404, 'Not Found')]],
+        ];
+    }
+
+    public function testNetIntelSuccessNeverResetsEvaluateFailureStreak(): void
+    {
+        $this->transport->queue(
+            FakeTransport::problem(503, 'Service Unavailable'),
+            self::json(self::netIntelBody()),
+            FakeTransport::problem(503, 'Service Unavailable')
+        );
+        $client = $this->client(['breakerFailureThreshold' => 2]);
+
+        $client->evaluateOtpSend(['ip' => self::IP]);
+        self::assertNotNull($client->netIntel('8.8.8.8'));
+        $client->evaluateOtpSend(['ip' => self::IP]);
+
+        self::assertTrue($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen());
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_NETINTEL)->isOpen());
+    }
+
     public function testOpenBreakerSkipsNetIntelButNotLookup(): void
     {
         $body = ['ip' => '8.8.8.8', 'country' => ['iso_code' => 'US']];
         $this->transport->queue(self::json($body));
         $client = $this->client();
-        $client->getCircuitBreaker()->open(30);
+        $client->getCircuitBreaker(CircuitBreaker::ROUTE_NETINTEL)->open(30);
 
         self::assertNull($client->netIntel('8.8.8.8'));
         self::assertSame(0, $this->transport->count());
@@ -243,7 +302,8 @@ final class ClientNetIntelTest extends ClientTestCase
 
         self::assertNull($client->lookup(self::IP));
         // Lookup never touches the circuit breaker of the API key.
-        self::assertFalse($client->getCircuitBreaker()->isOpen());
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen());
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_NETINTEL)->isOpen());
         self::assertCount($expectedLogRecords, $this->logger->records);
         foreach ($this->logger->records as $record) {
             self::assertSame('warning', $record['level']);

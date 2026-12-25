@@ -28,6 +28,13 @@ final class Config
     public const MIN_PHONE_PREFIX_DIGITS = 2;
     public const MAX_PHONE_PREFIX_DIGITS = 7;
 
+    public const DEFAULT_BREAKER_FAILURE_THRESHOLD = 5;
+    public const DEFAULT_BREAKER_OPEN_SECONDS = 15;
+    public const DEFAULT_BREAKER_MISCONFIG_OPEN_SECONDS = 60;
+    public const DEFAULT_BREAKER_MISCONFIGURATION_THRESHOLD = 2;
+    public const DEFAULT_BREAKER_MAX_RETRY_AFTER = 30;
+    public const MAX_BREAKER_RETRY_AFTER = 300;
+
     /**
      * Environment variable read by fromEnv() for each option.
      */
@@ -46,6 +53,8 @@ final class Config
         'ARGUS_BREAKER_FAILURE_THRESHOLD' => 'breakerFailureThreshold',
         'ARGUS_BREAKER_OPEN_SECONDS' => 'breakerOpenSeconds',
         'ARGUS_BREAKER_MISCONFIG_OPEN_SECONDS' => 'breakerMisconfigOpenSeconds',
+        'ARGUS_BREAKER_MISCONFIGURATION_THRESHOLD' => 'breakerMisconfigurationThreshold',
+        'ARGUS_BREAKER_MAX_RETRY_AFTER' => 'breakerMaxRetryAfter',
         'ARGUS_DEFER_EVENTS' => 'deferEvents',
         'ARGUS_IDEMPOTENCY_KEY_PREFIX' => 'idempotencyKeyPrefix',
         'ARGUS_PERSISTENT_CONNECTIONS' => 'persistentConnections',
@@ -63,9 +72,11 @@ final class Config
         'timeoutMs' => self::DEFAULT_TIMEOUT_MS,
         'eventsTimeoutMs' => self::DEFAULT_EVENTS_TIMEOUT_MS,
         'netIntelTimeoutMs' => self::DEFAULT_NETINTEL_TIMEOUT_MS,
-        'breakerFailureThreshold' => 5,
-        'breakerOpenSeconds' => 15,
-        'breakerMisconfigOpenSeconds' => 60,
+        'breakerFailureThreshold' => self::DEFAULT_BREAKER_FAILURE_THRESHOLD,
+        'breakerOpenSeconds' => self::DEFAULT_BREAKER_OPEN_SECONDS,
+        'breakerMisconfigOpenSeconds' => self::DEFAULT_BREAKER_MISCONFIG_OPEN_SECONDS,
+        'breakerMisconfigurationThreshold' => self::DEFAULT_BREAKER_MISCONFIGURATION_THRESHOLD,
+        'breakerMaxRetryAfter' => self::DEFAULT_BREAKER_MAX_RETRY_AFTER,
         'deferEvents' => false,
         'idempotencyKeyPrefix' => '',
         'persistentConnections' => true,
@@ -100,6 +111,10 @@ final class Config
     private int $breakerOpenSeconds;
 
     private int $breakerMisconfigOpenSeconds;
+
+    private int $breakerMisconfigurationThreshold;
+
+    private int $breakerMaxRetryAfter;
 
     private bool $deferEvents;
 
@@ -190,6 +205,8 @@ final class Config
         $this->breakerFailureThreshold = self::clamp($int('breakerFailureThreshold'), 1, 1000);
         $this->breakerOpenSeconds = self::clamp($int('breakerOpenSeconds'), 1, 3600);
         $this->breakerMisconfigOpenSeconds = self::clamp($int('breakerMisconfigOpenSeconds'), 1, 3600);
+        $this->breakerMisconfigurationThreshold = self::clamp($int('breakerMisconfigurationThreshold'), 1, 1000);
+        $this->breakerMaxRetryAfter = self::clamp($int('breakerMaxRetryAfter'), 1, self::MAX_BREAKER_RETRY_AFTER);
         $this->deferEvents = $bool('deferEvents');
         $this->persistentConnections = $bool('persistentConnections');
 
@@ -395,6 +412,16 @@ final class Config
         return $this->breakerMisconfigOpenSeconds;
     }
 
+    public function getBreakerMisconfigurationThreshold(): int
+    {
+        return $this->breakerMisconfigurationThreshold;
+    }
+
+    public function getBreakerMaxRetryAfter(): int
+    {
+        return $this->breakerMaxRetryAfter;
+    }
+
     public function isDeferEvents(): bool
     {
         return $this->deferEvents;
@@ -432,6 +459,8 @@ final class Config
             'breakerFailureThreshold' => $this->breakerFailureThreshold,
             'breakerOpenSeconds' => $this->breakerOpenSeconds,
             'breakerMisconfigOpenSeconds' => $this->breakerMisconfigOpenSeconds,
+            'breakerMisconfigurationThreshold' => $this->breakerMisconfigurationThreshold,
+            'breakerMaxRetryAfter' => $this->breakerMaxRetryAfter,
             'deferEvents' => $this->deferEvents,
             'idempotencyKeyPrefix' => $this->idempotencyKeyPrefix,
             'persistentConnections' => $this->persistentConnections,

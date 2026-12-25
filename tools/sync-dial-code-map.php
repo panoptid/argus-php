@@ -1,15 +1,15 @@
 <?php
 
 /**
- * Regenerates the dial code tables from the Argus server source of truth.
+ * Regenerates the dial code tables from the canonical Argus API dial-code fixture.
  *
- * The Argus server derives the country of a phone number from its prefix with a table
- * kept in the Go file `phone_country.go` (package `signals`). The SDK must resolve
- * countries exactly the same way, so its table is generated, never edited by hand.
+ * The Argus server and every official SDK derive the country of a phone number from
+ * its E.164 calling prefix using the same tables defined in `dial_codes.json`. The SDK
+ * tables are generated from that JSON fixture and must not be edited by hand.
  *
  * Usage:
  *
- *     php tools/sync-dial-code-map.php /path/to/phone_country.go
+ *     php tools/sync-dial-code-map.php /path/to/dial_codes.json
  *
  * It rewrites the block between the "generated" markers in src/Phone/DialCodeMap.php
  * and tests/fixtures/dial_code_tables.json, which the test suite compares with each other.
@@ -21,64 +21,73 @@ if (PHP_SAPI !== 'cli') {
     exit(1);
 }
 
-$goFile = $argv[1] ?? '';
-if ($goFile === '' || !is_file($goFile)) {
-    fwrite(STDERR, "Usage: php tools/sync-dial-code-map.php /path/to/phone_country.go\n");
+$jsonFile = $argv[1] ?? '';
+if ($jsonFile === '' || !is_file($jsonFile)) {
+    fwrite(STDERR, "Usage: php tools/sync-dial-code-map.php /path/to/dial_codes.json\n");
     exit(2);
 }
 
-$source = (string) file_get_contents($goFile);
+$raw = file_get_contents($jsonFile);
+if (!is_string($raw)) {
+    fwrite(STDERR, "Failed to read {$jsonFile}\n");
+    exit(1);
+}
 
-/** Go variable name => [PHP constant name, key length, fixture key] */
+$decoded = json_decode($raw, true);
+if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded)) {
+    fwrite(STDERR, "Invalid JSON in {$jsonFile}: " . json_last_error_msg() . "\n");
+    exit(1);
+}
+
+/** Fixture JSON key => [PHP constant name, key length] */
 $tables = [
-    'e164TwoDigit' => ['TWO_DIGIT', 2, 'two_digit'],
-    'e164ThreeDigit' => ['THREE_DIGIT', 3, 'three_digit'],
-    'ukCrownDependency' => ['UK_CROWN_DEPENDENCY', 6, 'uk_crown_dependency'],
-    'nanpNonUS' => ['NANP_NON_US', 4, 'nanp_non_us'],
+    'two_digit' => ['TWO_DIGIT', 2],
+    'three_digit' => ['THREE_DIGIT', 3],
+    'uk_crown_dependency' => ['UK_CROWN_DEPENDENCY', 6],
+    'nanp_non_us' => ['NANP_NON_US', 4],
 ];
 
 $parsed = [];
-foreach ($tables as $goName => [$constant, $keyLength, $fixtureKey]) {
-    $pattern = '/^var ' . preg_quote($goName, '/') . ' = map\[string\]string\{(.*?)^\}/ms';
-    if (preg_match($pattern, $source, $match) !== 1) {
-        fwrite(STDERR, "Table {$goName} not found in {$goFile}\n");
-        exit(1);
-    }
-    // Drop Go line comments so a commented-out entry is never imported.
-    $body = (string) preg_replace('~//[^\n]*~', '', $match[1]);
-    preg_match_all('/"([0-9]+)":\s*"([A-Z]{2})"/', $body, $pairs, PREG_SET_ORDER);
-    if ($pairs === []) {
-        fwrite(STDERR, "Table {$goName} is empty\n");
+foreach ($tables as $fixtureKey => [$constant, $keyLength]) {
+    $rawTable = $decoded[$fixtureKey] ?? null;
+    if (!is_array($rawTable) || $rawTable === []) {
+        fwrite(STDERR, "Table {$fixtureKey} is missing or empty in {$jsonFile}\n");
         exit(1);
     }
 
     $entries = [];
-    foreach ($pairs as $pair) {
-        if (strlen($pair[1]) !== $keyLength) {
-            fwrite(STDERR, "Table {$goName}: prefix {$pair[1]} must have {$keyLength} digits\n");
+    foreach ($rawTable as $prefix => $iso) {
+        $key = (string) $prefix;
+        if (preg_match('/\A[1-9][0-9]{' . ($keyLength - 1) . '}\z/', $key) !== 1) {
+            fwrite(STDERR, "Table {$fixtureKey}: prefix {$key} must have {$keyLength} digits without a leading zero\n");
             exit(1);
         }
-        if (isset($entries[$pair[1]])) {
-            fwrite(STDERR, "Table {$goName}: duplicate prefix {$pair[1]}\n");
+        if (!is_string($iso) || preg_match('/\A[A-Z]{2}\z/', $iso) !== 1) {
+            fwrite(STDERR, "Table {$fixtureKey}: prefix {$key} must map to a two-letter uppercase ISO country code\n");
             exit(1);
         }
-        $entries[$pair[1]] = $pair[2];
+        if (isset($entries[$key])) {
+            fwrite(STDERR, "Table {$fixtureKey}: duplicate prefix {$key}\n");
+            exit(1);
+        }
+        $entries[$key] = $iso;
     }
     ksort($entries, SORT_STRING);
-    $parsed[$goName] = $entries;
+    $parsed[$fixtureKey] = $entries;
 }
 
 $php = '';
 $fixture = [];
-foreach ($tables as $goName => [$constant, $keyLength, $fixtureKey]) {
-    $entries = $parsed[$goName];
+foreach ($tables as $fixtureKey => [$constant, $keyLength]) {
+    $entries = $parsed[$fixtureKey];
     $fixture[$fixtureKey] = $entries;
 
     $php .= "    /**\n     * @var array<int, string>\n     */\n";
     $php .= "    public const {$constant} = [\n";
     $line = [];
     foreach ($entries as $prefix => $iso) {
-        $line[] = "'{$prefix}' => '{$iso}'";
+        $prefixStr = (string) $prefix;
+        $line[] = "'{$prefixStr}' => '{$iso}'";
         if (count($line) === 6) {
             $php .= '        ' . implode(', ', $line) . ",\n";
             $line = [];
@@ -93,7 +102,11 @@ $php = rtrim($php, "\n") . "\n";
 
 $root = dirname(__DIR__);
 $classFile = $root . '/src/Phone/DialCodeMap.php';
-$class = (string) file_get_contents($classFile);
+$class = file_get_contents($classFile);
+if (!is_string($class)) {
+    fwrite(STDERR, "Failed to read {$classFile}\n");
+    exit(1);
+}
 $begin = "    // <generated:tables>\n";
 $end = "    // </generated:tables>\n";
 $from = strpos($class, $begin);
@@ -107,6 +120,10 @@ file_put_contents($classFile, $class);
 
 $fixtureFile = $root . '/tests/fixtures/dial_code_tables.json';
 $json = json_encode($fixture, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_FORCE_OBJECT);
+if (!is_string($json)) {
+    fwrite(STDERR, "Failed to encode {$fixtureFile}\n");
+    exit(1);
+}
 file_put_contents($fixtureFile, $json . "\n");
 
 $total = 0;

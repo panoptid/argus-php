@@ -394,9 +394,11 @@ Yii3 definition also read the environment variables.
 | `timeoutMs` | `ARGUS_TIMEOUT_MS` | `500` | Total budget of an evaluation. |
 | `eventsTimeoutMs` | `ARGUS_EVENTS_TIMEOUT_MS` | `1000` | Total budget of an outcome report. |
 | `netIntelTimeoutMs` | `ARGUS_NETINTEL_TIMEOUT_MS` | `1000` | Total budget of `netIntel()` and `lookup()`. |
-| `breakerFailureThreshold` | `ARGUS_BREAKER_FAILURE_THRESHOLD` | `5` | Consecutive failures that open the breaker. |
-| `breakerOpenSeconds` | `ARGUS_BREAKER_OPEN_SECONDS` | `15` | How long it stays open. |
-| `breakerMisconfigOpenSeconds` | `ARGUS_BREAKER_MISCONFIG_OPEN_SECONDS` | `60` | How long it stays open after 401, 403 or 404. |
+| `breakerFailureThreshold` | `ARGUS_BREAKER_FAILURE_THRESHOLD` | `5` | Consecutive failures that open a route's breaker. |
+| `breakerOpenSeconds` | `ARGUS_BREAKER_OPEN_SECONDS` | `15` | How long a route's breaker stays open. |
+| `breakerMisconfigOpenSeconds` | `ARGUS_BREAKER_MISCONFIG_OPEN_SECONDS` | `60` | How long a route's breaker stays open after consecutive 401, 403 or 404 responses. |
+| `breakerMisconfigurationThreshold` | `ARGUS_BREAKER_MISCONFIGURATION_THRESHOLD` | `2` | Consecutive 401, 403 or 404 responses that open a route's breaker. |
+| `breakerMaxRetryAfter` | `ARGUS_BREAKER_MAX_RETRY_AFTER` | `30` | Maximum seconds a 429 `Retry-After` header keeps a route's breaker open (1 to 300). |
 | `deferEvents` | `ARGUS_DEFER_EVENTS` | `false` | Send outcome reports after the response has reached the user. |
 | `idempotencyKeyPrefix` | `ARGUS_IDEMPOTENCY_KEY_PREFIX` | empty | Prefix for every `Idempotency-Key`, up to 64 characters of `A-Z a-z 0-9 . _ : -`. |
 | `persistentConnections` | `ARGUS_PERSISTENT_CONNECTIONS` | `true` | Reuse connections; on PHP 8.5+ also between PHP-FPM requests. |
@@ -477,19 +479,24 @@ with `isFailOpen() === true`, a `null` decision id, and a reason:
 | Timeout, DNS, TLS or connection error | `transport_error` | warning | counts as a failure |
 | HTTP 5xx, or an unexpected redirect | `http_503`, ... | warning | counts as a failure |
 | HTTP 200 that is not a decision | `invalid_response` | warning | counts as a failure |
-| HTTP 401, 403 or 404 | `http_401`, ... | **error** | opens at once for `breakerMisconfigOpenSeconds` |
-| HTTP 429 | `rate_limited` | warning | opens for the `Retry-After` time |
+| HTTP 401, 403 or 404 | `http_401`, ... | **error** | opens that route's breaker for `breakerMisconfigOpenSeconds` after `breakerMisconfigurationThreshold` consecutive responses (default 2) |
+| HTTP 429 | `rate_limited` | warning | opens that route's breaker for the `Retry-After` time, capped at `breakerMaxRetryAfter` (default 30 s) |
 | Other 4xx (422 validation, 409 conflict) | `http_422`, ... | **error** | untouched (Argus is healthy; the request is wrong) |
-| Breaker is open | `breaker_open` | none | no network call is made (`lookup()` excepted, see below) |
+| Breaker is open | `breaker_open` | none | no network call is made on that route (`lookup()` excepted, see below) |
 | Anything unexpected inside the SDK | `exception` | error | untouched |
 
 A rejected API key or a wrong `baseUrl` is the dangerous case: everything keeps
-working and nothing is protected. The SDK reports it at `error` level (to PHP's
-`error_log` when you configured no logger) and stops calling Argus for a minute at a
-time instead of adding a failed request to every login.
+working and nothing is protected. The SDK reports every 401, 403 or 404 at `error`
+level (to PHP's `error_log` when you configured no logger) and, after
+`breakerMisconfigurationThreshold` consecutive errors on a route (2 by default), stops
+calling that route for `breakerMisconfigOpenSeconds` (a minute by default) instead of
+adding a failed request to every login.
 
-The breaker is shared by all calls to one endpoint. Where its state lives decides
-whether it can protect the *next* request:
+Circuit breakers are isolated per route (`/v1/evaluate`, `/v1/events`, and
+`/v1/netintel`), so rate limits or errors on `/v1/netintel` or `/v1/events` never open
+or reset the `/v1/evaluate` breaker, and `202` responses on `/v1/events` never reset
+`/v1/evaluate` failure streaks. Where state lives decides whether a breaker can
+protect the *next* request:
 
 | Environment | Default store | State shared between requests |
 |---|---|---|
@@ -500,13 +507,15 @@ whether it can protect the *next* request:
 
 Pass any `Panoptid\Argus\CircuitBreaker\StateStoreInterface` as the third constructor
 argument of `Client` to choose, for example `new Psr16StateStore($yourPsr16Cache)`.
-Cache keys are `argus.cb.<namespace>.fails` and `.open`, where the namespace is the
-first 24 hexadecimal characters of SHA-256 of the base URL, a line feed and the API
-key (the digest the Go and .NET SDKs use). Staging and production, or two
-applications with different keys on one shared cache, never trip each other's
-breaker, and the key itself never appears in the cache. A store that fails is treated
-as "breaker closed", and an open period read from a shared cache is trusted for one
-hour at most.
+Cache keys use dot-separated PSR-16-safe names (`argus.cb.<namespace>.<route>.fails`,
+`.open`, and `.misconfig`), where `<route>` is `evaluate`, `events`, or `netintel` and
+`<namespace>` is the first 24 hexadecimal characters of SHA-256 of the base URL, a line
+feed and the API key (the digest the Go and .NET SDKs use). Keys contain only
+`A-Z a-z 0-9 _ .` (no colons or other PSR-16 reserved characters). Staging and
+production, two applications with different keys, or different routes on one shared
+cache never trip each other's breaker, and the key itself never appears in the cache.
+A store that fails is treated as "breaker closed", and an open period read from a
+shared cache is trusted for one hour at most.
 
 `lookup()` uses the public route, which needs no API key: it never consults or opens
 the breaker, so a rejected key does not hide it, and a failing lookup does not stop

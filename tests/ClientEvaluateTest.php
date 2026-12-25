@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 namespace Panoptid\Argus\Tests;
 
+use Panoptid\Argus\CircuitBreaker\CircuitBreaker;
+use Panoptid\Argus\CircuitBreaker\Psr16StateStore;
 use Panoptid\Argus\Client;
 use Panoptid\Argus\Config;
 use Panoptid\Argus\Dto\Decision;
 use Panoptid\Argus\Phone\PhoneNormalizerInterface;
+use Panoptid\Argus\Tests\Support\ArrayCache;
 use Panoptid\Argus\Tests\Support\ClientTestCase;
 use Panoptid\Argus\Tests\Support\FakeTransport;
 use Panoptid\Argus\Transport\Response;
@@ -1009,25 +1012,59 @@ final class ClientEvaluateTest extends ClientTestCase
     /**
      * @dataProvider misconfigurationStatuses
      */
-    public function testConfigurationErrorOpensTheBreakerAtOnceAndIsLoud(int $status): void
+    public function testConfigurationErrorOpensTheBreakerAfterConsecutiveThresholdAndIsLoud(int $status): void
     {
         $this->transport->always(FakeTransport::problem($status, 'Rejected'));
         $client = $this->client(['breakerMisconfigOpenSeconds' => 120]);
 
         $first = $client->evaluateOtpSend(['ip' => self::IP]);
-        $second = $client->evaluateOtpSend(['ip' => self::IP]);
-
         self::assertSame('http_' . $status, $first->getFailOpenReason());
-        self::assertSame(Decision::REASON_BREAKER_OPEN, $second->getFailOpenReason());
-        self::assertSame(1, $this->transport->count(), 'a rejected key is not retried on every request');
+        self::assertFalse($client->getCircuitBreaker()->isOpen(), 'a single 401/403/404 must not trip the breaker by default');
+        self::assertSame(1, $this->transport->count());
+
+        $second = $client->evaluateOtpSend(['ip' => self::IP]);
+        self::assertSame('http_' . $status, $second->getFailOpenReason());
+        self::assertTrue($client->getCircuitBreaker()->isOpen(), 'two consecutive 401/403/404 responses open the breaker');
+        self::assertSame(2, $this->transport->count());
         self::assertEqualsWithDelta(120, $client->getCircuitBreaker()->getRemainingOpenSeconds(), 1);
 
+        $third = $client->evaluateOtpSend(['ip' => self::IP]);
+        self::assertSame(Decision::REASON_BREAKER_OPEN, $third->getFailOpenReason());
+        self::assertSame(2, $this->transport->count(), 'a rejected key is not retried while the breaker is open');
+
         $errors = $this->logger->messages('error');
-        self::assertCount(1, $errors);
+        self::assertCount(2, $errors);
         self::assertStringContainsString('http=' . $status, $errors[0]);
         self::assertStringContainsString('Argus rejected the request with HTTP ' . $status . ': check baseUrl and apiKey', $errors[0]);
-        self::assertStringContainsString('next attempt in 120 s', $errors[0]);
+        self::assertStringContainsString('Argus rejected the request with HTTP ' . $status . ': check baseUrl and apiKey', $errors[1]);
+        self::assertStringContainsString('next attempt in 120 s', $errors[1]);
         $this->assertLogsAreClean();
+    }
+
+    public function testInterveningSuccessResetsMisconfigurationStreakAndThresholdIsConfigurable(): void
+    {
+        $this->transport->queue(
+            FakeTransport::problem(401, 'Unauthorized'),
+            FakeTransport::decision(),
+            FakeTransport::problem(401, 'Unauthorized')
+        );
+        $client = $this->client();
+
+        self::assertSame('http_401', $client->evaluateOtpSend(['ip' => self::IP])->getFailOpenReason());
+        self::assertFalse($client->evaluateOtpSend(['ip' => self::IP])->isFailOpen());
+        self::assertSame('http_401', $client->evaluateOtpSend(['ip' => self::IP])->getFailOpenReason());
+        self::assertFalse($client->getCircuitBreaker()->isOpen(), 'an intervening 200 resets the misconfiguration streak');
+
+        // Custom threshold = 1 trips on the first misconfiguration response.
+        $this->transport->always(FakeTransport::problem(403, 'Forbidden'));
+        $strictClient = $this->client([
+            'baseUrl' => 'https://strict-misconfig.example.com',
+            'breakerMisconfigurationThreshold' => 1,
+            'breakerMisconfigOpenSeconds' => 90,
+        ]);
+        self::assertSame('http_403', $strictClient->evaluateOtpSend(['ip' => self::IP])->getFailOpenReason());
+        self::assertTrue($strictClient->getCircuitBreaker()->isOpen());
+        self::assertEqualsWithDelta(90, $strictClient->getCircuitBreaker()->getRemainingOpenSeconds(), 1);
     }
 
     /**
@@ -1067,9 +1104,61 @@ final class ClientEvaluateTest extends ClientTestCase
             'zero' => ['0', 1],
             'garbage' => ['soon', 1],
             'negative' => ['-5', 1],
-            'capped' => ['86400', 300],
-            'HTTP date' => [gmdate('D, d M Y H:i:s \G\M\T', time() + 30), 30],
+            'default cap is 30 seconds' => ['86400', 30],
+            'HTTP date' => [gmdate('D, d M Y H:i:s \G\M\T', time() + 20), 20],
+            'HTTP date capped at 30 seconds' => [gmdate('D, d M Y H:i:s \G\M\T', time() + 120), 30],
         ];
+    }
+
+    public function testRateLimitRespectsConfiguredBreakerMaxRetryAfter(): void
+    {
+        $this->transport->always(FakeTransport::problem(429, 'Too Many Requests', [], ['Retry-After' => '180']));
+
+        $custom = $this->client(['breakerMaxRetryAfter' => 120]);
+        $custom->evaluateOtpSend(['ip' => self::IP]);
+        self::assertEqualsWithDelta(120, $custom->getCircuitBreaker()->getRemainingOpenSeconds(), 1);
+
+        $maxed = $this->client(['baseUrl' => 'https://max-retry.example.com', 'breakerMaxRetryAfter' => 9999]);
+        $this->transport->always(FakeTransport::problem(429, 'Too Many Requests', [], ['Retry-After' => '86400']));
+        $maxed->evaluateOtpSend(['ip' => self::IP]);
+        self::assertEqualsWithDelta(300, $maxed->getCircuitBreaker()->getRemainingOpenSeconds(), 1);
+    }
+
+    public function testStrictPsr16StoreWorksForAllRoutesWithoutReservedCharacters(): void
+    {
+        $cache = new ArrayCache();
+        $cache->strictKeys = true;
+        $client = new Client(
+            new Config(self::KEY, self::SECRET, ['breakerFailureThreshold' => 2]),
+            $this->transport,
+            new Psr16StateStore($cache),
+            $this->logger
+        );
+
+        $this->transport->queue(
+            FakeTransport::problem(429, 'Too Many Requests', [], ['Retry-After' => '20']),
+            FakeTransport::problem(503, 'Service Unavailable'),
+            FakeTransport::problem(503, 'Service Unavailable'),
+            FakeTransport::problem(404, 'Not Found'),
+            FakeTransport::problem(404, 'Not Found')
+        );
+
+        $client->evaluateOtpSend(['ip' => self::IP]);
+        $client->recordOtpVerify(FakeTransport::DECISION_ID);
+        $client->recordOtpVerify(FakeTransport::DECISION_ID);
+        $client->netIntel('8.8.8.8');
+        $client->netIntel('8.8.8.8');
+
+        self::assertTrue($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen());
+        self::assertTrue($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVENTS)->isOpen());
+        self::assertTrue($client->getCircuitBreaker(CircuitBreaker::ROUTE_NETINTEL)->isOpen());
+        self::assertSame([], $cache->rejectedKeys);
+        self::assertNotSame([], $cache->keys);
+
+        foreach ($cache->keys as $key) {
+            self::assertMatchesRegularExpression('/\A[A-Za-z0-9_.]{1,64}\z/', $key);
+            self::assertFalse(strpbrk($key, '{}()/\\@:'));
+        }
     }
 
     public function testNeverThrowsWhateverHappensInside(): void
