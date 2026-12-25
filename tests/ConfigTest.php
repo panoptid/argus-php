@@ -32,6 +32,8 @@ final class ConfigTest extends TestCase
         self::assertSame(5, $config->getBreakerFailureThreshold());
         self::assertSame(15, $config->getBreakerOpenSeconds());
         self::assertSame(60, $config->getBreakerMisconfigOpenSeconds());
+        self::assertSame(2, $config->getBreakerMisconfigurationThreshold());
+        self::assertSame(30, $config->getBreakerMaxRetryAfter());
         self::assertFalse($config->isDeferEvents());
         self::assertSame('', $config->getIdempotencyKeyPrefix());
         self::assertTrue($config->isPersistentConnections());
@@ -81,13 +83,24 @@ final class ConfigTest extends TestCase
             'phonePrefixDigits' => 12,
             'breakerFailureThreshold' => 0,
             'breakerOpenSeconds' => 0,
+            'breakerMisconfigurationThreshold' => 0,
+            'breakerMaxRetryAfter' => 0,
             'netIntelTimeoutMs' => 5,
         ]);
 
         self::assertSame(7, $config->getPhonePrefixDigits());
         self::assertSame(1, $config->getBreakerFailureThreshold());
         self::assertSame(1, $config->getBreakerOpenSeconds());
+        self::assertSame(1, $config->getBreakerMisconfigurationThreshold());
+        self::assertSame(1, $config->getBreakerMaxRetryAfter());
         self::assertSame(20, $config->getNetIntelTimeoutMs());
+
+        $upper = new Config(self::KEY, self::SECRET, [
+            'breakerMisconfigurationThreshold' => 5000,
+            'breakerMaxRetryAfter' => 86400,
+        ]);
+        self::assertSame(1000, $upper->getBreakerMisconfigurationThreshold());
+        self::assertSame(300, $upper->getBreakerMaxRetryAfter());
 
         self::assertSame(2, (new Config(self::KEY, self::SECRET, ['phonePrefixDigits' => 1]))->getPhonePrefixDigits());
     }
@@ -270,6 +283,8 @@ final class ConfigTest extends TestCase
             'ARGUS_CONNECT_TIMEOUT_MS' => '700',
             'ARGUS_TIMEOUT_MS' => '1000',
             'ARGUS_EVENTS_TIMEOUT_MS' => '2000',
+            'ARGUS_BREAKER_MISCONFIGURATION_THRESHOLD' => '4',
+            'ARGUS_BREAKER_MAX_RETRY_AFTER' => '90',
             'ARGUS_DEFER_EVENTS' => 'true',
             'ARGUS_PHONE_PREFIX_DIGITS' => '',
             'UNRELATED' => 'ignored',
@@ -282,6 +297,8 @@ final class ConfigTest extends TestCase
         self::assertSame(700, $config->getConnectTimeoutMs());
         self::assertSame(1000, $config->getTimeoutMs());
         self::assertSame(2000, $config->getEventsTimeoutMs());
+        self::assertSame(4, $config->getBreakerMisconfigurationThreshold());
+        self::assertSame(90, $config->getBreakerMaxRetryAfter());
         self::assertTrue($config->isDeferEvents());
         self::assertSame(5, $config->getPhonePrefixDigits(), 'an empty variable counts as not set');
 

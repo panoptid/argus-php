@@ -121,9 +121,19 @@ class ArgusClient extends Component
     public $breakerOpenSeconds = 15;
 
     /**
-     * @var int|string Seconds the circuit breaker stays open after a 401, 403 or 404 response.
+     * @var int|string Seconds the circuit breaker stays open after consecutive 401, 403 or 404 responses.
      */
-    public $breakerMisconfigOpenSeconds = 60;
+    public $breakerMisconfigOpenSeconds = Config::DEFAULT_BREAKER_MISCONFIG_OPEN_SECONDS;
+
+    /**
+     * @var int|string Consecutive 401, 403 or 404 responses that open a route's circuit breaker.
+     */
+    public $breakerMisconfigurationThreshold = Config::DEFAULT_BREAKER_MISCONFIGURATION_THRESHOLD;
+
+    /**
+     * @var int|string Maximum seconds a 429 Retry-After header may keep a route's circuit breaker open.
+     */
+    public $breakerMaxRetryAfter = Config::DEFAULT_BREAKER_MAX_RETRY_AFTER;
 
     /**
      * @var bool|int|string Send record*() outcomes after the response has been delivered to the user.
@@ -417,6 +427,13 @@ class ArgusClient extends Component
 
     /**
      * Computes the key-versioned, domain-separated HMAC-SHA256 of a canonical value: "v1:<64 hex>".
+     *
+     * Delegates validation and hashing to EntityHasher so an empty or unset hmacSecret
+     * or an invalid hmacKeyVersion never silently computes an HMAC keyed with an empty
+     * secret. With strictConfig enabled, invalid credentials throw yii\base\InvalidConfigException;
+     * otherwise the configuration error is logged and an empty string is returned.
+     *
+     * @throws InvalidConfigException Only with strictConfig, when hmacSecret or hmacKeyVersion is invalid.
      */
     public function hmacEntity(
         string $kind,
@@ -424,9 +441,20 @@ class ArgusClient extends Component
         string $canonical
     ): string {
         $secret = is_string($this->hmacSecret) ? $this->hmacSecret : '';
-        $version = is_string($this->hmacKeyVersion) ? $this->hmacKeyVersion : 'v1';
+        $version = is_string($this->hmacKeyVersion) ? $this->hmacKeyVersion : '';
 
-        return $version . ':' . hash_hmac('sha256', $kind . ':' . $canonical, $secret);
+        try {
+            $hasher = new EntityHasher($secret, $version);
+        } catch (ArgusConfigException $e) {
+            if ($this->isStrictConfig()) {
+                throw new InvalidConfigException('ArgusClient: ' . $e->getMessage(), 0, $e);
+            }
+            $this->reportConfigError('ArgusClient: ' . $e->getMessage());
+
+            return '';
+        }
+
+        return $hasher->hash($kind, $canonical);
     }
 
     /**
@@ -563,6 +591,8 @@ class ArgusClient extends Component
             'breakerFailureThreshold' => $this->breakerFailureThreshold,
             'breakerOpenSeconds' => $this->breakerOpenSeconds,
             'breakerMisconfigOpenSeconds' => $this->breakerMisconfigOpenSeconds,
+            'breakerMisconfigurationThreshold' => $this->breakerMisconfigurationThreshold,
+            'breakerMaxRetryAfter' => $this->breakerMaxRetryAfter,
             'deferEvents' => $this->deferEvents,
             'idempotencyKeyPrefix' => $this->idempotencyKeyPrefix,
             'persistentConnections' => $this->persistentConnections,

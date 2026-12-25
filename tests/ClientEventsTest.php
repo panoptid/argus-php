@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace Panoptid\Argus\Tests;
 
+use Panoptid\Argus\CircuitBreaker\CircuitBreaker;
 use Panoptid\Argus\Client;
 use Panoptid\Argus\Config;
-use Panoptid\Argus\Dto\Decision;
 use Panoptid\Argus\Dto\EventOutcomeResult;
 use Panoptid\Argus\Tests\Support\ClientTestCase;
 use Panoptid\Argus\Tests\Support\FakeTransport;
@@ -214,35 +214,103 @@ final class ClientEventsTest extends ClientTestCase
         ];
     }
 
-    public function testEventsAndEvaluateShareOneBreaker(): void
+    public function testEventsBreakerIsIsolatedFromEvaluateAndNetIntel(): void
     {
-        $this->transport->always(Response::transportError('curl error 7: connection refused'));
+        $this->transport->queue(
+            Response::transportError('curl error 7: connection refused'),
+            Response::transportError('curl error 7: connection refused'),
+            Response::transportError('curl error 7: connection refused'),
+            FakeTransport::decision(),
+            new Response(200, ['Content-Type' => 'application/json'], '{"ip":"198.51.100.23"}')
+        );
         $client = $this->client(['breakerFailureThreshold' => 3]);
 
         $client->recordOtpVerify(self::ID);
         $client->recordOtpVerify(self::ID);
-        $client->evaluateOtpSend(['ip' => self::IP]);
+        $client->recordOtpVerify(self::ID);
         self::assertSame(3, $this->transport->count());
-        self::assertTrue($client->getCircuitBreaker()->isOpen());
+        self::assertTrue($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVENTS)->isOpen());
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen());
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_NETINTEL)->isOpen());
 
         $skipped = $client->recordOtpVerify(self::ID);
         self::assertSame(EventOutcomeResult::REASON_BREAKER_OPEN, $skipped->getReason());
         self::assertFalse($skipped->isSuccess());
-        self::assertSame(Decision::REASON_BREAKER_OPEN, $client->evaluateOtpSend(['ip' => self::IP])->getFailOpenReason());
-        self::assertNull($client->netIntel('198.51.100.23'));
-        self::assertSame(3, $this->transport->count(), 'nothing is sent while the breaker is open');
+        self::assertSame(3, $this->transport->count(), 'events skips while its own breaker is open');
+
+        // Evaluate and NetIntel keep working independently.
+        self::assertFalse($client->evaluateOtpSend(['ip' => self::IP])->isFailOpen());
+        self::assertNotNull($client->netIntel('198.51.100.23'));
+        self::assertSame(5, $this->transport->count());
     }
 
-    public function testARejectedKeyOnEventsStopsEvaluateToo(): void
+    /**
+     * @dataProvider isolatedEventFailureResponses
+     *
+     * @param list<Response> $responses
+     */
+    public function testEventsFailuresNeverOpenEvaluateBreaker(array $responses): void
     {
-        $this->transport->always(FakeTransport::problem(403, 'Forbidden'));
-        $client = $this->client();
+        foreach ($responses as $response) {
+            $this->transport->queue($response);
+        }
+        $this->transport->queue(FakeTransport::decision());
+        $client = $this->client(['breakerFailureThreshold' => 2]);
 
-        $client->recordOtpVerify(self::ID);
+        foreach ($responses as $ignored) {
+            $client->recordOtpVerify(self::ID);
+        }
 
-        self::assertSame(Decision::REASON_BREAKER_OPEN, $client->evaluateOtpSend(['ip' => self::IP])->getFailOpenReason());
-        self::assertSame(1, $this->transport->count());
-        self::assertCount(1, $this->logger->messages('error'));
+        self::assertTrue($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVENTS)->isOpen());
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen());
+        self::assertFalse($client->evaluateOtpSend(['ip' => self::IP])->isFailOpen());
+    }
+
+    /**
+     * @return array<string, array{0: list<Response>}>
+     */
+    public static function isolatedEventFailureResponses(): array
+    {
+        return [
+            'HTTP 429 on events' => [[FakeTransport::problem(429, 'Too Many Requests', [], ['Retry-After' => '20'])]],
+            'HTTP 503 on events' => [[FakeTransport::problem(503, 'Service Unavailable'), FakeTransport::problem(503, 'Service Unavailable')]],
+            'HTTP 404 on events' => [[FakeTransport::problem(404, 'Not Found'), FakeTransport::problem(404, 'Not Found')]],
+        ];
+    }
+
+    public function testEvents202NeverResetsEvaluateFailureStreak(): void
+    {
+        $this->transport->queue(
+            FakeTransport::problem(503, 'Service Unavailable'),
+            FakeTransport::problem(503, 'Service Unavailable'),
+            FakeTransport::accepted(),
+            FakeTransport::problem(503, 'Service Unavailable')
+        );
+        $client = $this->client(['breakerFailureThreshold' => 3]);
+
+        $client->evaluateOtpSend(['ip' => self::IP]);
+        $client->evaluateOtpSend(['ip' => self::IP]);
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen());
+
+        // A 202 on /v1/events must not clear /v1/evaluate's failure streak.
+        self::assertTrue($client->recordOtpVerify(self::ID)->isAccepted());
+
+        $client->evaluateOtpSend(['ip' => self::IP]);
+        self::assertTrue($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen());
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVENTS)->isOpen());
+
+        // Same isolation for misconfiguration streaks (401/403/404).
+        $misconfigClient = $this->client(['baseUrl' => 'https://events-iso.example.com']);
+        $this->transport->queue(
+            FakeTransport::problem(404, 'Not Found'),
+            FakeTransport::accepted(),
+            FakeTransport::problem(404, 'Not Found')
+        );
+        $misconfigClient->evaluateOtpSend(['ip' => self::IP]);
+        self::assertTrue($misconfigClient->recordOtpVerify(self::ID)->isAccepted());
+        $misconfigClient->evaluateOtpSend(['ip' => self::IP]);
+        self::assertTrue($misconfigClient->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen());
+        self::assertFalse($misconfigClient->getCircuitBreaker(CircuitBreaker::ROUTE_EVENTS)->isOpen());
     }
 
     public function testDeferredOutcomesAreQueuedAndFlushedLater(): void
@@ -378,7 +446,7 @@ final class ClientEventsTest extends ClientTestCase
         $this->transport->always(FakeTransport::accepted());
         $client = $this->client(['deferEvents' => true]);
         $client->recordOtpVerify(self::ID);
-        $client->getCircuitBreaker()->open(30);
+        $client->getCircuitBreaker(CircuitBreaker::ROUTE_EVENTS)->open(30);
 
         self::assertSame(0, $client->flushDeferredEvents());
         self::assertSame(0, $this->transport->count());

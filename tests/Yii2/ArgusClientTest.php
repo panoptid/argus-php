@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Panoptid\Argus\Tests\Yii2;
 
+use Panoptid\Argus\CircuitBreaker\CircuitBreaker;
 use Panoptid\Argus\CircuitBreaker\InMemoryStateStore;
 use Panoptid\Argus\Client;
 use Panoptid\Argus\Phone\PhoneNormalizerInterface;
@@ -622,24 +623,31 @@ final class ArgusClientTest extends TestCase
     {
         $this->transport->always(Response::transportError('curl error 7: connection refused'));
         $argus = $this->argus(['breakerFailureThreshold' => 2, 'breakerOpenSeconds' => 30]);
-        $breaker = $argus->getCoreClient()->getCircuitBreaker();
+        $evalBreaker = $argus->getCoreClient()->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE);
+        $eventsBreaker = $argus->getCoreClient()->getCircuitBreaker(CircuitBreaker::ROUTE_EVENTS);
 
         $argus->evaluateOtpSend([]);
-        self::assertSame(1, Yii::$app->cache->get($breaker->getFailuresKey()));
-        $argus->recordOtpVerify(self::ID);
+        self::assertSame(1, Yii::$app->cache->get($evalBreaker->getFailuresKey()));
 
-        self::assertGreaterThan(time(), Yii::$app->cache->get($breaker->getOpenUntilKey()));
-        self::assertSame(2, $this->transport->count());
-
-        self::assertSame(self::FAIL_OPEN, $argus->evaluateOtpSend([]));
+        // A failure on /v1/events lives on its own route breaker and must not open /v1/evaluate.
         self::assertFalse($argus->recordOtpVerify(self::ID));
+        self::assertSame(1, Yii::$app->cache->get($eventsBreaker->getFailuresKey()));
+        self::assertFalse(Yii::$app->cache->get($evalBreaker->getOpenUntilKey()));
+
+        $argus->evaluateOtpSend([]);
+        self::assertGreaterThan(time(), Yii::$app->cache->get($evalBreaker->getOpenUntilKey()));
+        self::assertSame(3, $this->transport->count());
+
+        // Evaluate is skipped while its breaker is open; netIntel stays isolated on its own route.
+        self::assertSame(self::FAIL_OPEN, $argus->evaluateOtpSend([]));
+        self::assertSame(3, $this->transport->count(), 'no evaluate request while its breaker is open');
         self::assertNull($argus->netIntel('8.8.8.8'));
-        self::assertSame(2, $this->transport->count(), 'no request while the breaker is open');
+        self::assertSame(4, $this->transport->count(), 'netintel uses its own isolated route breaker');
 
         // A second component instance, as in the next PHP-FPM request, sees the same state.
         $next = new ArgusClient(['apiKey' => self::KEY, 'hmacSecret' => self::SECRET, 'transport' => $this->transport]);
         self::assertSame(self::FAIL_OPEN, $next->evaluateOtpSend([]));
-        self::assertSame(2, $this->transport->count());
+        self::assertSame(4, $this->transport->count());
 
         $categories = array_column($this->logs(Logger::LEVEL_WARNING), 'category');
         self::assertContains(ArgusClient::class . '::circuitBreaker', $categories);
@@ -651,14 +659,33 @@ final class ArgusClientTest extends TestCase
         $argus = $this->argus();
 
         self::assertSame(self::FAIL_OPEN, $argus->evaluateOtpSend([]));
+        self::assertSame(1, $this->transport->count(), 'first 401 does not open the breaker by default');
         self::assertSame(self::FAIL_OPEN, $argus->evaluateOtpSend([]));
-        self::assertSame(1, $this->transport->count());
+        self::assertSame(2, $this->transport->count(), 'second consecutive 401 opens the breaker');
+        self::assertSame(self::FAIL_OPEN, $argus->evaluateOtpSend([]));
+        self::assertSame(2, $this->transport->count(), 'third call is skipped while the breaker is open');
 
         $errors = $this->logs(Logger::LEVEL_ERROR);
-        self::assertCount(1, $errors);
+        self::assertCount(2, $errors);
         self::assertSame(ArgusClient::class . '::evaluate', $errors[0]['category']);
         self::assertStringContainsString('check baseUrl and apiKey', $errors[0]['message']);
+        self::assertStringContainsString('next attempt in 60 s', $errors[1]['message']);
         self::assertStringNotContainsString(self::KEY, $errors[0]['message']);
+    }
+
+    public function testBreakerMaxRetryAfterAndMisconfigurationThresholdAreConfigurable(): void
+    {
+        $this->transport->always(FakeTransport::problem(429, 'Too Many Requests', [], ['Retry-After' => '180']));
+        $argus = $this->argus([
+            'breakerMaxRetryAfter' => 45,
+            'breakerMisconfigurationThreshold' => 1,
+        ]);
+
+        self::assertSame(45, $argus->getCoreClient()->getConfig()->getBreakerMaxRetryAfter());
+        self::assertSame(1, $argus->getCoreClient()->getConfig()->getBreakerMisconfigurationThreshold());
+
+        $argus->evaluateOtpSend([]);
+        self::assertEqualsWithDelta(45, $argus->getCoreClient()->getCircuitBreaker()->getRemainingOpenSeconds(), 1);
     }
 
     /**
@@ -810,6 +837,88 @@ final class ArgusClientTest extends TestCase
             'v2:6e21befaae1d54878c9f0d410ec6de31bbadc646f17710148b5a2d4bc51147c8',
             $argus->hmacEntity('phone', '+12025550123')
         );
+    }
+
+    /**
+     * @dataProvider invalidHmacCredentials
+     *
+     * @param mixed $secret
+     * @param mixed $version
+     */
+    public function testHmacEntityNeverHashesWithEmptySecretOrInvalidVersionWhenNotStrict($secret, $version, bool $enabled): void
+    {
+        $emptySecretHmac = 'v1:' . hash_hmac('sha256', 'phone:+79000000123', '');
+        $argus = $this->argus([
+            'enabled' => $enabled,
+            'hmacSecret' => $secret,
+            'hmacKeyVersion' => $version,
+            'strictConfig' => false,
+        ]);
+
+        $beforeErrors = count($this->logs(Logger::LEVEL_ERROR));
+        $hash = $argus->hmacEntity('phone', '+79000000123');
+
+        self::assertSame('', $hash);
+        self::assertNotSame($emptySecretHmac, $hash, 'hmacEntity() must never compute a hash keyed with ""');
+
+        $errors = $this->logs(Logger::LEVEL_ERROR);
+        self::assertGreaterThan($beforeErrors, count($errors), 'hmacEntity() must log an error on invalid credentials');
+        $categories = array_column($errors, 'category');
+        self::assertContains(ArgusClient::class . '::config', $categories);
+        foreach ($errors as $record) {
+            self::assertStringNotContainsString(self::SECRET, $record['message']);
+        }
+    }
+
+    /**
+     * @dataProvider invalidHmacCredentials
+     *
+     * @param mixed $secret
+     * @param mixed $version
+     */
+    public function testHmacEntityThrowsInvalidConfigExceptionWhenStrict($secret, $version, bool $enabled): void
+    {
+        if ($enabled) {
+            $argus = $this->argus(['strictConfig' => true]);
+            $argus->hmacSecret = $secret;
+            $argus->hmacKeyVersion = $version;
+        } else {
+            $argus = $this->argus([
+                'enabled' => false,
+                'hmacSecret' => $secret,
+                'hmacKeyVersion' => $version,
+                'strictConfig' => true,
+            ]);
+        }
+
+        try {
+            $argus->hmacEntity('phone', '+79000000123');
+            self::fail('Expected yii\base\InvalidConfigException');
+        } catch (InvalidConfigException $e) {
+            self::assertStringNotContainsString(self::SECRET, $e->getMessage());
+            self::assertStringStartsWith('ArgusClient: ', $e->getMessage());
+        }
+    }
+
+    /**
+     * @return array<string, array{0: mixed, 1: mixed, 2: bool}>
+     */
+    public static function invalidHmacCredentials(): array
+    {
+        return [
+            'empty secret (enabled)' => ['', 'v1', true],
+            'empty secret (disabled)' => ['', 'v1', false],
+            'getenv false secret' => [false, 'v1', false],
+            'null secret' => [null, 'v1', false],
+            'non-string secret' => [12345, 'v1', false],
+            'empty key version' => [self::SECRET, '', true],
+            'missing v prefix' => [self::SECRET, '1', true],
+            'zero key version' => [self::SECRET, 'v0', true],
+            'uppercase key version' => [self::SECRET, 'V1', true],
+            'null key version' => [self::SECRET, null, true],
+            'false key version' => [self::SECRET, false, false],
+            'integer key version' => [self::SECRET, 2, true],
+        ];
     }
 
     public function testACustomPhoneNormalizerIsUsedEverywhere(): void

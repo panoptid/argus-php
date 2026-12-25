@@ -32,8 +32,16 @@ final class CircuitBreakerTest extends TestCase
         };
     }
 
-    private function breaker(?StateStoreInterface $store = null, int $threshold = 3, int $openSeconds = 15, ?RecordingLogger $logger = null, string $url = self::URL, string $apiKey = ''): CircuitBreaker
-    {
+    private function breaker(
+        ?StateStoreInterface $store = null,
+        int $threshold = 3,
+        int $openSeconds = 15,
+        ?RecordingLogger $logger = null,
+        string $url = self::URL,
+        string $apiKey = '',
+        string $route = '',
+        int $misconfigThreshold = 2
+    ): CircuitBreaker {
         return new CircuitBreaker(
             $store ?? new InMemoryStateStore($this->clock()),
             $url,
@@ -41,7 +49,9 @@ final class CircuitBreakerTest extends TestCase
             $openSeconds,
             new LoggerAdapter($logger),
             $this->clock(),
-            $apiKey
+            $apiKey,
+            $route,
+            $misconfigThreshold
         );
     }
 
@@ -223,12 +233,117 @@ final class CircuitBreakerTest extends TestCase
 
     public function testKeysAreLegalForEveryCacheBackend(): void
     {
-        $breaker = $this->breaker();
+        $routes = ['', CircuitBreaker::ROUTE_EVALUATE, CircuitBreaker::ROUTE_EVENTS, CircuitBreaker::ROUTE_NETINTEL, 'bad:route/with@reserved{}()\\chars'];
 
-        foreach ([$breaker->getFailuresKey(), $breaker->getOpenUntilKey()] as $key) {
-            // PSR-16 guarantees only A-Z, a-z, 0-9, "_" and "." in keys of up to 64 characters.
-            self::assertMatchesRegularExpression('/\A[A-Za-z0-9_.]{1,64}\z/', $key);
+        foreach ($routes as $route) {
+            $breaker = $this->breaker(null, 3, 15, null, self::URL, 'ak_example', $route);
+            foreach ([$breaker->getFailuresKey(), $breaker->getOpenUntilKey(), $breaker->getMisconfigKey()] as $key) {
+                // PSR-16 guarantees only A-Z, a-z, 0-9, "_" and "." in keys of up to 64 characters,
+                // and strictly forbids {}()/\@:.
+                self::assertMatchesRegularExpression('/\A[A-Za-z0-9_.]{1,64}\z/', $key);
+                self::assertFalse(strpbrk($key, '{}()/\\@:'), 'PSR-16 reserved character in key: ' . $key);
+            }
         }
+    }
+
+    public function testRouteKeysAreDotSeparatedDistinctAndWorkWithStrictPsr16Store(): void
+    {
+        $cache = new ArrayCache();
+        $cache->strictKeys = true;
+        $store = new Psr16StateStore($cache);
+
+        $evaluate = $this->breaker($store, 2, 15, null, self::URL, 'ak_example', CircuitBreaker::ROUTE_EVALUATE);
+        $events = $this->breaker($store, 2, 15, null, self::URL, 'ak_example', CircuitBreaker::ROUTE_EVENTS);
+        $netIntel = $this->breaker($store, 2, 15, null, self::URL, 'ak_example', CircuitBreaker::ROUTE_NETINTEL);
+
+        $ns = CircuitBreaker::namespaceFor(self::URL, 'ak_example');
+        self::assertSame('argus.cb.' . $ns . '.evaluate.fails', $evaluate->getFailuresKey());
+        self::assertSame('argus.cb.' . $ns . '.evaluate.open', $evaluate->getOpenUntilKey());
+        self::assertSame('argus.cb.' . $ns . '.evaluate.misconfig', $evaluate->getMisconfigKey());
+        self::assertSame('argus.cb.' . $ns . '.events.open', $events->getOpenUntilKey());
+        self::assertSame('argus.cb.' . $ns . '.netintel.open', $netIntel->getOpenUntilKey());
+        self::assertSame('evaluate', $evaluate->getRoute());
+
+        // Exercise failures, misconfigs, successes, and resets on all routes against the strict store.
+        self::assertFalse($events->recordFailure());
+        self::assertTrue($events->recordFailure());
+        self::assertTrue($events->isOpen());
+        self::assertFalse($evaluate->isOpen(), 'events failure must not open evaluate breaker');
+        self::assertFalse($netIntel->isOpen(), 'events failure must not open netintel breaker');
+
+        self::assertFalse($netIntel->recordMisconfiguration(60));
+        self::assertTrue($netIntel->recordMisconfiguration(60));
+        self::assertTrue($netIntel->isOpen());
+        self::assertFalse($evaluate->isOpen(), 'netintel misconfig must not open evaluate breaker');
+
+        // A failure on evaluate followed by success on events must not reset evaluate's streak.
+        self::assertFalse($evaluate->recordFailure());
+        $events->recordSuccess();
+        self::assertTrue($evaluate->recordFailure(), 'events success must not reset evaluate failure streak');
+        self::assertTrue($evaluate->isOpen());
+
+        $evaluate->reset();
+        $events->reset();
+        $netIntel->reset();
+
+        self::assertSame([], $cache->rejectedKeys, 'strict PSR-16 cache must accept every generated key');
+        self::assertNotSame([], $cache->keys);
+        foreach ($cache->keys as $key) {
+            self::assertMatchesRegularExpression('/\A[A-Za-z0-9_.]{1,64}\z/', $key);
+            self::assertFalse(strpbrk($key, '{}()/\\@:'));
+        }
+    }
+
+    public function testRecordMisconfigurationRequiresConsecutiveThresholdAndReopensOnHalfOpenProbe(): void
+    {
+        $breaker = $this->breaker(null, 5, 15, null, self::URL, '', CircuitBreaker::ROUTE_EVALUATE, 2);
+
+        self::assertFalse($breaker->recordMisconfiguration(60));
+        self::assertFalse($breaker->isOpen());
+
+        // A healthy response resets the misconfiguration counter.
+        $breaker->recordSuccess();
+        self::assertFalse($breaker->recordMisconfiguration(60));
+        self::assertFalse($breaker->isOpen());
+
+        // Second consecutive misconfiguration opens the breaker.
+        self::assertTrue($breaker->recordMisconfiguration(60));
+        self::assertTrue($breaker->isOpen());
+        self::assertSame(60, $breaker->getRemainingOpenSeconds());
+
+        // After the open period ends, a single misconfiguration probe reopens it immediately.
+        $this->now += 60;
+        self::assertFalse($breaker->isOpen());
+        self::assertTrue($breaker->recordMisconfiguration(60));
+        self::assertTrue($breaker->isOpen());
+
+        // A successful probe clears the misconfiguration streak for good.
+        $this->now += 60;
+        $breaker->recordSuccess();
+        self::assertFalse($breaker->recordMisconfiguration(60));
+        self::assertFalse($breaker->isOpen());
+
+        // Failures older than the window are forgotten.
+        $this->now += CircuitBreaker::FAILURE_WINDOW_SECONDS + 1;
+        self::assertFalse($breaker->recordMisconfiguration(60));
+        self::assertFalse($breaker->isOpen());
+    }
+
+    public function testRecordMisconfigurationWithThresholdOneOpensImmediately(): void
+    {
+        $breaker = $this->breaker(null, 5, 15, null, self::URL, '', CircuitBreaker::ROUTE_EVALUATE, 1);
+
+        self::assertTrue($breaker->recordMisconfiguration(45));
+        self::assertTrue($breaker->isOpen());
+        self::assertSame(45, $breaker->getRemainingOpenSeconds());
+    }
+
+    public function testRecordMisconfigurationWithNullStoreReturnsFalse(): void
+    {
+        $breaker = $this->breaker(new NullStateStore(), 1, 15, null, self::URL, '', CircuitBreaker::ROUTE_EVALUATE, 1);
+
+        self::assertFalse($breaker->recordMisconfiguration(60));
+        self::assertFalse($breaker->isOpen());
     }
 
     public function testThresholdOfOneOpensOnTheFirstFailure(): void
@@ -271,6 +386,7 @@ final class CircuitBreakerTest extends TestCase
         $breaker = $this->breaker($store, 1);
 
         self::assertFalse($breaker->recordFailure());
+        self::assertFalse($breaker->recordMisconfiguration(60));
         $breaker->recordSuccess();
         $breaker->open(30);
         $breaker->reset();

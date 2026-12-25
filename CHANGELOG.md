@@ -7,6 +7,37 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- `breakerMisconfigurationThreshold` (`ARGUS_BREAKER_MISCONFIGURATION_THRESHOLD`, default
+  `2`, clamped `1..1000`) and `breakerMaxRetryAfter` (`ARGUS_BREAKER_MAX_RETRY_AFTER`,
+  default `30` s, clamped `1..300` s) configuration options on `Config`, `Yii2\ArgusClient`,
+  and Yii3 `config/params.php`.
+- Optional `$route` parameter on `Client::getCircuitBreaker(string $route = CircuitBreaker::ROUTE_EVALUATE)`
+  to inspect per-route circuit breakers (`evaluate`, `events`, `netintel`).
+
+### Changed
+
+- Circuit breakers are now isolated per route (`evaluate`, `events`, `netintel`) with
+  PSR-16-safe dot-separated cache keys (`argus.cb.<namespace>.<route>.fails`, `.open`,
+  `.misconfig`), so rate limits or failures on `/v1/netintel` or `/v1/events` never open
+  or reset the `/v1/evaluate` breaker, and `202` responses on `/v1/events` never reset
+  `/v1/evaluate` failure streaks.
+- HTTP 429 `Retry-After` backoff now defaults to a 30-second cap (configurable via
+  `breakerMaxRetryAfter`, previously hard-coded at 300 s).
+- HTTP 401/403/404 responses now require 2 consecutive failures by default (configurable
+  via `breakerMisconfigurationThreshold`) before opening a route's circuit breaker.
+- Updated `tools/sync-dial-code-map.php` and `CONTRIBUTING.md` to sync dial-code tables
+  from the canonical language-neutral `dial_codes.json` contract fixture.
+
+### Fixed
+
+- `Yii2\ArgusClient::hmacEntity()` now delegates credential validation to `EntityHasher`
+  and never silently hashes with an empty secret or invalid `hmacKeyVersion`. When
+  `strictConfig` is `true`, invalid credentials throw `yii\base\InvalidConfigException`;
+  when `strictConfig` is `false`, the configuration error is logged and an empty string
+  is returned.
+
 ## [2.2.0] - 2026-12-22
 
 ### Added

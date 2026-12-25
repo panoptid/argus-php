@@ -19,7 +19,14 @@ final class ArrayCache
      */
     public array $keys = [];
 
+    /**
+     * @var list<string>
+     */
+    public array $rejectedKeys = [];
+
     public bool $broken = false;
+
+    public bool $strictKeys = false;
 
     /**
      * @param mixed $default
@@ -57,6 +64,11 @@ final class ArrayCache
     {
         if ($this->broken) {
             throw new \RuntimeException('cache backend is down');
+        }
+        if ($this->strictKeys && ($key === '' || strlen($key) > 64 || strpbrk($key, '{}()/\\@:') !== false)) {
+            $this->rejectedKeys[] = $key;
+            throw new class('Invalid PSR-16 cache key: ' . $key) extends \InvalidArgumentException implements \Psr\SimpleCache\InvalidArgumentException {
+            };
         }
         $this->keys[] = $key;
     }
