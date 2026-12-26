@@ -5,16 +5,22 @@ declare(strict_types=1);
 namespace Panoptid\Argus\Tests;
 
 use Panoptid\Argus\CircuitBreaker\ApcuStateStore;
+use Panoptid\Argus\CircuitBreaker\AtomicStateStoreInterface;
 use Panoptid\Argus\CircuitBreaker\CircuitBreaker;
 use Panoptid\Argus\CircuitBreaker\InMemoryStateStore;
 use Panoptid\Argus\CircuitBreaker\NullStateStore;
 use Panoptid\Argus\CircuitBreaker\Psr16StateStore;
 use Panoptid\Argus\CircuitBreaker\StateStoreInterface;
+use Panoptid\Argus\Client;
+use Panoptid\Argus\Config;
+use Panoptid\Argus\Dto\Decision;
 use Panoptid\Argus\Exception\InvalidConfigException;
 use Panoptid\Argus\Log\LoggerAdapter;
 use Panoptid\Argus\Tests\Support\ArrayCache;
+use Panoptid\Argus\Tests\Support\FakeTransport;
 use Panoptid\Argus\Tests\Support\RecordingLogger;
 use Panoptid\Argus\Tests\Support\TestCase;
+use Panoptid\Argus\Transport\Response;
 
 final class CircuitBreakerTest extends TestCase
 {
@@ -237,7 +243,7 @@ final class CircuitBreakerTest extends TestCase
 
         foreach ($routes as $route) {
             $breaker = $this->breaker(null, 3, 15, null, self::URL, 'ak_example', $route);
-            foreach ([$breaker->getFailuresKey(), $breaker->getOpenUntilKey(), $breaker->getMisconfigKey()] as $key) {
+            foreach ([$breaker->getFailuresKey(), $breaker->getOpenUntilKey(), $breaker->getMisconfigKey(), $breaker->getProbeKey()] as $key) {
                 // PSR-16 guarantees only A-Z, a-z, 0-9, "_" and "." in keys of up to 64 characters,
                 // and strictly forbids {}()/\@:.
                 self::assertMatchesRegularExpression('/\A[A-Za-z0-9_.]{1,64}\z/', $key);
@@ -260,6 +266,7 @@ final class CircuitBreakerTest extends TestCase
         self::assertSame('argus.cb.' . $ns . '.evaluate.fails', $evaluate->getFailuresKey());
         self::assertSame('argus.cb.' . $ns . '.evaluate.open', $evaluate->getOpenUntilKey());
         self::assertSame('argus.cb.' . $ns . '.evaluate.misconfig', $evaluate->getMisconfigKey());
+        self::assertSame('argus.cb.' . $ns . '.evaluate.probe', $evaluate->getProbeKey());
         self::assertSame('argus.cb.' . $ns . '.events.open', $events->getOpenUntilKey());
         self::assertSame('argus.cb.' . $ns . '.netintel.open', $netIntel->getOpenUntilKey());
         self::assertSame('evaluate', $evaluate->getRoute());
@@ -391,6 +398,7 @@ final class CircuitBreakerTest extends TestCase
         $breaker->open(30);
         $breaker->reset();
         self::assertFalse($breaker->isOpen());
+        self::assertTrue($breaker->allowRequest());
         self::assertSame(0, $breaker->getRemainingOpenSeconds());
     }
 
@@ -424,6 +432,12 @@ final class CircuitBreakerTest extends TestCase
         // Some backends hand integers back as strings.
         $cache->items['argus.cb.x.fails'] = '5';
         self::assertSame(5, $store->get('argus.cb.x.fails'));
+        $cache->items['argus.cb.x.fails'] = -100;
+        self::assertSame(0, $store->get('argus.cb.x.fails'), 'corrupt negative ints are clamped to zero');
+        $cache->items['argus.cb.x.fails'] = '-5';
+        self::assertNull($store->get('argus.cb.x.fails'), 'negative numeric strings are rejected');
+        $cache->items['argus.cb.x.fails'] = PHP_INT_MAX;
+        self::assertSame(PHP_INT_MAX, $store->get('argus.cb.x.fails'));
         $cache->items['argus.cb.x.fails'] = ['unexpected'];
         self::assertNull($store->get('argus.cb.x.fails'));
         $cache->items['argus.cb.x.fails'] = 'abc';
@@ -431,6 +445,293 @@ final class CircuitBreakerTest extends TestCase
 
         $store->delete('argus.cb.x.fails');
         self::assertSame([], $cache->items);
+    }
+
+    public function testCorruptNegativeAndMaxCountsAreClampedForFailuresAndMisconfigOnInMemoryStore(): void
+    {
+        $store = new InMemoryStateStore($this->clock());
+        $logger = new RecordingLogger();
+        $breaker = $this->breaker($store, 2, 15, $logger, self::URL, '', CircuitBreaker::ROUTE_EVALUATE, 2);
+
+        // Negative failure count injected directly into store must not suppress opening.
+        $store->set($breaker->getFailuresKey(), -100, 60);
+        self::assertFalse($breaker->recordFailure());
+        self::assertTrue($breaker->recordFailure());
+        self::assertTrue($breaker->isOpen());
+        $breaker->reset();
+
+        // PHP_INT_MAX failure count must not overflow to float or raise TypeError.
+        $store->set($breaker->getFailuresKey(), PHP_INT_MAX, 60);
+        self::assertTrue($breaker->recordFailure());
+        self::assertTrue($breaker->isOpen());
+        self::assertStringContainsString((string) CircuitBreaker::MAX_FAILURE_COUNT, $logger->all());
+        $breaker->reset();
+
+        // Negative misconfig count must not suppress opening.
+        $store->set($breaker->getMisconfigKey(), -100, 60);
+        self::assertFalse($breaker->recordMisconfiguration(60));
+        self::assertTrue($breaker->recordMisconfiguration(60));
+        self::assertTrue($breaker->isOpen());
+        $breaker->reset();
+
+        // PHP_INT_MAX misconfig count must not overflow to float or raise TypeError.
+        $store->set($breaker->getMisconfigKey(), PHP_INT_MAX, 60);
+        self::assertTrue($breaker->recordMisconfiguration(60));
+        self::assertTrue($breaker->isOpen());
+        $breaker->reset();
+
+        // Negative openUntil is treated as closed without underflow.
+        $store->set($breaker->getOpenUntilKey(), -100, 60);
+        self::assertFalse($breaker->isOpen());
+        self::assertTrue($breaker->allowRequest());
+        self::assertSame(0, $breaker->getRemainingOpenSeconds());
+    }
+
+    public function testCorruptNegativeAndMaxCountsAreClampedOnStrictPsr16Store(): void
+    {
+        $cache = new ArrayCache();
+        $cache->strictKeys = true;
+        $store = new Psr16StateStore($cache);
+        $breaker = $this->breaker($store, 2, 15, null, self::URL, 'ak_example', CircuitBreaker::ROUTE_EVALUATE, 2);
+
+        foreach ([-100, '-5'] as $corrupt) {
+            $cache->items[$breaker->getFailuresKey()] = $corrupt;
+            self::assertFalse($breaker->recordFailure());
+            self::assertTrue($breaker->recordFailure());
+            self::assertTrue($breaker->isOpen());
+            $breaker->reset();
+
+            $cache->items[$breaker->getMisconfigKey()] = $corrupt;
+            self::assertFalse($breaker->recordMisconfiguration(60));
+            self::assertTrue($breaker->recordMisconfiguration(60));
+            self::assertTrue($breaker->isOpen());
+            $breaker->reset();
+        }
+
+        $cache->items[$breaker->getFailuresKey()] = PHP_INT_MAX;
+        self::assertTrue($breaker->recordFailure());
+        self::assertTrue($breaker->isOpen());
+        $breaker->reset();
+
+        $cache->items[$breaker->getMisconfigKey()] = PHP_INT_MAX;
+        self::assertTrue($breaker->recordMisconfiguration(60));
+        self::assertTrue($breaker->isOpen());
+        $breaker->reset();
+
+        self::assertSame([], $cache->rejectedKeys);
+    }
+
+    public function testInFlightRecordSuccessDoesNotClearAnActiveOpenWindow(): void
+    {
+        foreach ([new InMemoryStateStore($this->clock()), new FakeAtomicStateStore($this->clock())] as $store) {
+            $breaker = $this->breaker($store, 3, 15, null, self::URL, '', CircuitBreaker::ROUTE_EVALUATE, 2);
+            $breaker->open(60);
+            self::assertTrue($breaker->isOpen());
+            self::assertFalse($breaker->allowRequest());
+
+            // In-flight success arrives while the breaker is actively open (openUntil > now).
+            $this->now += 10;
+            $breaker->recordSuccess();
+
+            self::assertTrue($breaker->isOpen(), 'active open window must survive an in-flight recordSuccess()');
+            self::assertFalse($breaker->allowRequest());
+            self::assertSame(50, $breaker->getRemainingOpenSeconds());
+
+            // Half-open state stays armed: once the 60s window expires, one failure reopens immediately.
+            $this->now += 50;
+            self::assertFalse($breaker->isOpen());
+            self::assertTrue($breaker->recordFailure(), 'in-flight recordSuccess() must not clear half-open failure count');
+            self::assertTrue($breaker->isOpen());
+
+            // Once half-open is reached again, a real probe success closes the breaker for good.
+            $this->now += 15;
+            self::assertTrue($breaker->allowRequest());
+            $breaker->recordSuccess();
+            self::assertFalse($breaker->isOpen());
+            self::assertFalse($breaker->recordFailure());
+            self::assertFalse($breaker->recordFailure());
+            self::assertFalse($breaker->isOpen());
+            $breaker->reset();
+
+            // Same protection for a misconfiguration open window: in-flight recordSuccess()
+            // must not clear .open or the half-open .misconfig count.
+            self::assertFalse($breaker->recordMisconfiguration(60));
+            self::assertTrue($breaker->recordMisconfiguration(60));
+            $this->now += 10;
+            $breaker->recordSuccess();
+            self::assertTrue($breaker->isOpen());
+            self::assertSame(50, $breaker->getRemainingOpenSeconds());
+            $this->now += 50;
+            self::assertTrue($breaker->recordMisconfiguration(60));
+            self::assertTrue($breaker->isOpen());
+
+            $this->now = 1800000000;
+        }
+    }
+
+    public function testAtomicStoreOpenNeverShortensLongerWindowAndPreservesFailuresTtl(): void
+    {
+        $store = new FakeAtomicStateStore($this->clock());
+        $breaker = $this->breaker($store, 3, 15, null, self::URL, 'ak_example', CircuitBreaker::ROUTE_EVALUATE, 2);
+
+        $breaker->open(60);
+        self::assertSame(60, $breaker->getRemainingOpenSeconds());
+        $failsExpiryAfter60 = $store->expiresAt($breaker->getFailuresKey());
+
+        // Concurrent shorter open(15) must never shorten open(60) or its half-open .fails TTL.
+        $breaker->open(15);
+        self::assertSame(60, $breaker->getRemainingOpenSeconds());
+        self::assertSame($this->now + 60, $store->get($breaker->getOpenUntilKey()));
+        self::assertSame($failsExpiryAfter60, $store->expiresAt($breaker->getFailuresKey()));
+
+        // A longer open(120) extends the window monotonically.
+        $breaker->open(120);
+        self::assertSame(120, $breaker->getRemainingOpenSeconds());
+        self::assertSame($this->now + 120, $store->get($breaker->getOpenUntilKey()));
+
+        // Another shorter open(15) still cannot shorten open(120).
+        $breaker->open(15);
+        self::assertSame(120, $breaker->getRemainingOpenSeconds());
+        self::assertGreaterThan(0, $store->setIntMaxCalls);
+    }
+
+    public function testAtomicStoreHalfOpenGrantsSingleWinnerProbeLease(): void
+    {
+        $store = new FakeAtomicStateStore($this->clock());
+        $breaker = $this->breaker($store, 2, 15, null, self::URL, 'ak_example', CircuitBreaker::ROUTE_EVALUATE, 2);
+
+        // Closed state allows every request without touching the probe lease.
+        self::assertTrue($breaker->allowRequest());
+        self::assertTrue($breaker->allowRequest());
+        self::assertSame(0, $store->probeLeaseCalls);
+
+        $breaker->open(15);
+        self::assertTrue($breaker->isOpen());
+        self::assertFalse($breaker->allowRequest());
+        self::assertSame(0, $store->probeLeaseCalls, 'active open window rejects without acquiring probe lease');
+
+        // Enter half-open: isOpen() is read-only and does not steal the probe lease.
+        $this->now += 15;
+        self::assertFalse($breaker->isOpen());
+        self::assertSame(0, $store->probeLeaseCalls);
+
+        // Only the first worker wins the probe lease; concurrent workers fail open.
+        self::assertTrue($breaker->allowRequest());
+        self::assertFalse($breaker->allowRequest());
+        self::assertFalse($breaker->allowRequest());
+        self::assertSame(3, $store->probeLeaseCalls);
+        self::assertSame($breaker->getProbeKey(), $store->lastProbeKey);
+        self::assertMatchesRegularExpression('/\A[A-Za-z0-9_.]{1,64}\z/', (string) $store->lastProbeKey);
+        self::assertFalse(strpbrk((string) $store->lastProbeKey, '{}()/\\@:'));
+
+        // A failed probe reopens the breaker and clears the probe lease for the next half-open turn.
+        self::assertTrue($breaker->recordFailure());
+        self::assertTrue($breaker->isOpen());
+        self::assertNull($store->get($breaker->getProbeKey()));
+
+        // Next half-open window grants a fresh single-winner lease.
+        $this->now += 15;
+        self::assertTrue($breaker->allowRequest());
+        self::assertFalse($breaker->allowRequest());
+
+        // If the probing worker crashes, lease expiry lets another worker probe.
+        $this->now += CircuitBreaker::PROBE_LEASE_SECONDS;
+        self::assertTrue($breaker->allowRequest());
+        self::assertFalse($breaker->allowRequest());
+
+        // A successful probe closes the breaker so all subsequent workers proceed freely.
+        $breaker->recordSuccess();
+        $probeCallsBefore = $store->probeLeaseCalls;
+        self::assertTrue($breaker->allowRequest());
+        self::assertTrue($breaker->allowRequest());
+        self::assertSame($probeCallsBefore, $store->probeLeaseCalls);
+    }
+
+    public function testAtomicStoreIncrementsAndClampsFailsAndMisconfig(): void
+    {
+        $store = new FakeAtomicStateStore($this->clock());
+        $breaker = $this->breaker($store, 3, 15, null, self::URL, 'ak_example', CircuitBreaker::ROUTE_EVALUATE, 2);
+
+        // Normal atomic increments for .fails.
+        self::assertFalse($breaker->recordFailure());
+        self::assertFalse($breaker->recordFailure());
+        self::assertTrue($breaker->recordFailure());
+        self::assertTrue($breaker->isOpen());
+        self::assertSame(3, $store->incrementCalls);
+        $breaker->reset();
+
+        // Normal atomic increments for .misconfig.
+        self::assertFalse($breaker->recordMisconfiguration(60));
+        self::assertTrue($breaker->recordMisconfiguration(60));
+        self::assertTrue($breaker->isOpen());
+        self::assertSame(5, $store->incrementCalls);
+        $breaker->reset();
+
+        // Corrupt negative and PHP_INT_MAX values on atomic store for both .fails and .misconfig.
+        $store->setRaw($breaker->getFailuresKey(), -100, 60);
+        self::assertFalse($breaker->recordFailure());
+        self::assertFalse($breaker->recordFailure());
+        self::assertTrue($breaker->recordFailure());
+        $breaker->reset();
+
+        $store->setRaw($breaker->getFailuresKey(), PHP_INT_MAX, 60);
+        self::assertTrue($breaker->recordFailure());
+        self::assertTrue($breaker->isOpen());
+        $breaker->reset();
+
+        $store->setRaw($breaker->getMisconfigKey(), -100, 60);
+        self::assertFalse($breaker->recordMisconfiguration(60));
+        self::assertTrue($breaker->recordMisconfiguration(60));
+        $breaker->reset();
+
+        $store->setRaw($breaker->getMisconfigKey(), PHP_INT_MAX, 60);
+        self::assertTrue($breaker->recordMisconfiguration(60));
+        self::assertTrue($breaker->isOpen());
+        $breaker->reset();
+
+        // Store returning null from increment() fails open without opening the breaker.
+        $store->failIncrement = true;
+        self::assertFalse($breaker->recordFailure());
+        self::assertFalse($breaker->recordMisconfiguration(60));
+        self::assertFalse($breaker->isOpen());
+    }
+
+    public function testClientEnforcesSingleHalfOpenProbeWithAtomicStore(): void
+    {
+        $store = new FakeAtomicStateStore();
+        $transport = new FakeTransport();
+        $client = new Client(
+            new Config('arg_test_0123456789abcdef', 'argus-php-golden-test-secret', ['breakerFailureThreshold' => 2]),
+            $transport,
+            $store
+        );
+
+        // Seed evaluate breaker into half-open state (open window ended 1 second ago).
+        $evalBreaker = $client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE);
+        $store->set($evalBreaker->getOpenUntilKey(), time() - 1, 60);
+        $store->set($evalBreaker->getFailuresKey(), 1, 60);
+
+        $concurrentDecision = null;
+        $transport->queue(
+            static function () use ($client, &$concurrentDecision): Response {
+                // While probe #1 is in flight, concurrent worker #2 must fail open without hitting transport.
+                $concurrentDecision = $client->evaluateOtpSend(['ip' => '203.0.113.7']);
+
+                return FakeTransport::decision();
+            },
+            FakeTransport::decision()
+        );
+
+        $probeDecision = $client->evaluateOtpSend(['ip' => '203.0.113.7']);
+        self::assertFalse($probeDecision->isFailOpen());
+        self::assertInstanceOf(Decision::class, $concurrentDecision);
+        self::assertTrue($concurrentDecision->isFailOpen());
+        self::assertSame(Decision::REASON_BREAKER_OPEN, $concurrentDecision->getFailOpenReason());
+
+        // After the probe succeeded, the breaker is closed and subsequent traffic proceeds normally.
+        $afterClose = $client->evaluateOtpSend(['ip' => '203.0.113.7']);
+        self::assertFalse($afterClose->isFailOpen());
+        self::assertSame(2, $transport->count());
     }
 
     public function testPsr16StoreSwallowsCacheFailures(): void
@@ -485,24 +786,256 @@ final class CircuitBreakerTest extends TestCase
         }
 
         $store = new ApcuStateStore();
-        $key = 'argus.cb.test.' . bin2hex(random_bytes(6));
+        self::assertInstanceOf(AtomicStateStoreInterface::class, $store);
+
+        $prefix = 'argus.cb.test.' . bin2hex(random_bytes(6));
+        $key = $prefix . '.basic';
+        $incKey = $prefix . '.inc';
+        $maxKey = $prefix . '.max';
+        $probeKey = $prefix . '.probe';
+        $breaker = $this->breaker(
+            $store,
+            2,
+            15,
+            null,
+            'https://apcu-test.example.com/' . $prefix,
+            'ak_test',
+            CircuitBreaker::ROUTE_EVALUATE,
+            2
+        );
+
         try {
+            // Basic get/set/delete and negative clamping.
             self::assertNull($store->get($key));
             $store->set($key, 3, 30);
             self::assertSame(3, $store->get($key));
+            apcu_store($key, -100, 30);
+            self::assertSame(0, $store->get($key), 'negative int is clamped to zero');
+            apcu_store($key, '-5', 30);
+            self::assertNull($store->get($key), 'negative numeric string is rejected');
+            apcu_store($key, '42', 30);
+            self::assertSame(42, $store->get($key));
             $store->delete($key);
             self::assertNull($store->get($key));
 
-            $breaker = new CircuitBreaker($store, 'https://apcu-test.example.com/' . $key, 1, 30);
-            try {
-                self::assertTrue($breaker->recordFailure());
-                self::assertTrue($breaker->isOpen());
-            } finally {
-                $breaker->reset();
-            }
+            // Atomic increment, corrupt value recovery, and PHP_INT_MAX ceiling clamp.
+            self::assertSame(1, $store->increment($incKey, 30, CircuitBreaker::MAX_FAILURE_COUNT));
+            self::assertSame(2, $store->increment($incKey, 30, CircuitBreaker::MAX_FAILURE_COUNT));
+            apcu_store($incKey, -100, 30);
+            self::assertSame(1, $store->increment($incKey, 30, CircuitBreaker::MAX_FAILURE_COUNT));
+            apcu_store($incKey, '-5', 30);
+            self::assertSame(1, $store->increment($incKey, 30, CircuitBreaker::MAX_FAILURE_COUNT));
+            apcu_store($incKey, PHP_INT_MAX, 30);
+            self::assertSame(
+                CircuitBreaker::MAX_FAILURE_COUNT,
+                $store->increment($incKey, 30, CircuitBreaker::MAX_FAILURE_COUNT)
+            );
+            self::assertSame(CircuitBreaker::MAX_FAILURE_COUNT, $store->get($incKey));
+
+            // Atomic monotonic setIntMax never shortens an existing larger value.
+            $store->setIntMax($maxKey, 1800000060, 60);
+            self::assertSame(1800000060, $store->get($maxKey));
+            $store->setIntMax($maxKey, 1800000015, 15);
+            self::assertSame(1800000060, $store->get($maxKey));
+            $store->setIntMax($maxKey, 1800000120, 120);
+            self::assertSame(1800000120, $store->get($maxKey));
+
+            // Atomic single-winner probe lease.
+            self::assertTrue($store->acquireProbeLease($probeKey, 30));
+            self::assertFalse($store->acquireProbeLease($probeKey, 30));
+            $store->delete($probeKey);
+            self::assertTrue($store->acquireProbeLease($probeKey, 30));
+
+            // Full CircuitBreaker lifecycle on ApcuStateStore.
+            $breaker->open(60);
+            self::assertTrue($breaker->isOpen());
+            self::assertSame(60, $breaker->getRemainingOpenSeconds());
+            $breaker->open(15);
+            self::assertSame(60, $breaker->getRemainingOpenSeconds(), 'open(15) must never shorten open(60)');
+
+            $this->now += 10;
+            $breaker->recordSuccess();
+            self::assertTrue($breaker->isOpen(), 'in-flight recordSuccess() while open must not clear open window');
+            self::assertSame(50, $breaker->getRemainingOpenSeconds());
+
+            // Enter half-open: single probe lease winner.
+            $this->now += 50;
+            self::assertFalse($breaker->isOpen());
+            self::assertTrue($breaker->allowRequest());
+            self::assertFalse($breaker->allowRequest());
+            $breaker->recordSuccess();
+            self::assertTrue($breaker->allowRequest());
+            self::assertTrue($breaker->allowRequest());
+
+            // Corrupt PHP_INT_MAX and negative counters on APCu for .fails and .misconfig.
+            apcu_store($breaker->getFailuresKey(), PHP_INT_MAX, 30);
+            self::assertTrue($breaker->recordFailure());
+            self::assertTrue($breaker->isOpen());
+            $breaker->reset();
+
+            apcu_store($breaker->getMisconfigKey(), -100, 30);
+            self::assertFalse($breaker->recordMisconfiguration(60));
+            self::assertTrue($breaker->recordMisconfiguration(60));
+            self::assertTrue($breaker->isOpen());
+            $breaker->reset();
             self::assertFalse($breaker->isOpen());
         } finally {
+            $breaker->reset();
             $store->delete($key);
+            $store->delete($incKey);
+            $store->delete($maxKey);
+            $store->delete($probeKey);
         }
+    }
+}
+
+/**
+ * Deterministic in-memory AtomicStateStoreInterface test double with injectable clock.
+ */
+final class FakeAtomicStateStore implements AtomicStateStoreInterface
+{
+    public int $incrementCalls = 0;
+
+    public int $setIntMaxCalls = 0;
+
+    public int $probeLeaseCalls = 0;
+
+    public ?string $lastProbeKey = null;
+
+    public bool $failIncrement = false;
+
+    /**
+     * @var array<string, array{0: mixed, 1: int}> key => [rawValue, expiresAt]
+     */
+    private array $items = [];
+
+    /**
+     * @var callable|null
+     */
+    private $clock;
+
+    /**
+     * @param callable|null $clock
+     */
+    public function __construct(?callable $clock = null)
+    {
+        $this->clock = $clock;
+    }
+
+    /**
+     * Injects a raw (possibly negative or non-int) value for corruption tests.
+     *
+     * @param mixed $value
+     */
+    public function setRaw(string $key, $value, int $ttlSeconds): void
+    {
+        $this->items[$key] = [$value, $this->now() + max(1, $ttlSeconds)];
+    }
+
+    public function expiresAt(string $key): ?int
+    {
+        return isset($this->items[$key]) ? $this->items[$key][1] : null;
+    }
+
+    public function get(string $key): ?int
+    {
+        $raw = $this->readLive($key);
+        if ($raw === null) {
+            return null;
+        }
+        if (is_int($raw)) {
+            return max(0, $raw);
+        }
+
+        return is_string($raw) && preg_match('/\A[0-9]{1,18}\z/', $raw) === 1 ? (int) $raw : null;
+    }
+
+    public function set(string $key, int $value, int $ttlSeconds): void
+    {
+        $this->items[$key] = [$value, $this->now() + max(1, $ttlSeconds)];
+    }
+
+    public function delete(string $key): void
+    {
+        unset($this->items[$key]);
+    }
+
+    public function increment(string $key, int $ttlSeconds, int $maxValue): ?int
+    {
+        $this->incrementCalls++;
+        if ($this->failIncrement) {
+            return null;
+        }
+        $ceiling = max(1, $maxValue);
+        $raw = $this->readLive($key);
+        if ($raw === null) {
+            $this->items[$key] = [1, $this->now() + max(1, $ttlSeconds)];
+
+            return 1;
+        }
+        if (is_int($raw)) {
+            $current = max(0, $raw);
+        } elseif (is_string($raw) && preg_match('/\A[0-9]{1,18}\z/', $raw) === 1) {
+            $current = (int) $raw;
+        } else {
+            $current = 0;
+        }
+        $next = $current >= $ceiling ? $ceiling : $current + 1;
+        $this->items[$key] = [$next, $this->items[$key][1]];
+
+        return $next;
+    }
+
+    public function setIntMax(string $key, int $value, int $ttlSeconds): void
+    {
+        $this->setIntMaxCalls++;
+        $target = max(0, $value);
+        $raw = $this->readLive($key);
+        if ($raw === null) {
+            $this->items[$key] = [$target, $this->now() + max(1, $ttlSeconds)];
+
+            return;
+        }
+        $current = is_int($raw)
+            ? $raw
+            : (is_string($raw) && preg_match('/\A[0-9]{1,18}\z/', $raw) === 1 ? (int) $raw : 0);
+        if ($current < $target) {
+            $this->items[$key] = [$target, $this->items[$key][1]];
+        }
+    }
+
+    public function acquireProbeLease(string $key, int $ttlSeconds): bool
+    {
+        $this->probeLeaseCalls++;
+        $this->lastProbeKey = $key;
+        if ($this->readLive($key) !== null) {
+            return false;
+        }
+        $this->items[$key] = [1, $this->now() + max(1, $ttlSeconds)];
+
+        return true;
+    }
+
+    /**
+     * @return mixed
+     */
+    private function readLive(string $key)
+    {
+        if (!isset($this->items[$key])) {
+            return null;
+        }
+        [$value, $expiresAt] = $this->items[$key];
+        if ($expiresAt <= $this->now()) {
+            unset($this->items[$key]);
+
+            return null;
+        }
+
+        return $value;
+    }
+
+    private function now(): int
+    {
+        return $this->clock !== null ? (int) ($this->clock)() : time();
     }
 }

@@ -430,10 +430,12 @@ class ArgusClient extends Component
      *
      * Delegates validation and hashing to EntityHasher so an empty or unset hmacSecret
      * or an invalid hmacKeyVersion never silently computes an HMAC keyed with an empty
-     * secret. With strictConfig enabled, invalid credentials throw yii\base\InvalidConfigException;
-     * otherwise the configuration error is logged and an empty string is returned.
+     * secret. When the component is enabled and strictConfig is true, invalid credentials
+     * throw yii\base\InvalidConfigException; when enabled with strictConfig false, the
+     * configuration error is logged and an empty string is returned; when the component
+     * is disabled, an empty string is returned without throwing or logging.
      *
-     * @throws InvalidConfigException Only with strictConfig, when hmacSecret or hmacKeyVersion is invalid.
+     * @throws InvalidConfigException Only when enabled with strictConfig, when hmacSecret or hmacKeyVersion is invalid.
      */
     public function hmacEntity(
         string $kind,
@@ -446,6 +448,9 @@ class ArgusClient extends Component
         try {
             $hasher = new EntityHasher($secret, $version);
         } catch (ArgusConfigException $e) {
+            if (!$this->isEnabled()) {
+                return '';
+            }
             if ($this->isStrictConfig()) {
                 throw new InvalidConfigException('ArgusClient: ' . $e->getMessage(), 0, $e);
             }

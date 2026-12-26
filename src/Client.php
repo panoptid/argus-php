@@ -308,7 +308,7 @@ class Client
                 return null;
             }
             $breaker = $this->getCircuitBreaker(CircuitBreaker::ROUTE_NETINTEL);
-            if ($breaker->isOpen()) {
+            if (!$breaker->allowRequest()) {
                 return null;
             }
 
@@ -572,7 +572,7 @@ class Client
             return Decision::failOpen(Decision::REASON_INVALID_EVENT_TYPE);
         }
         $breaker = $this->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE);
-        if ($breaker->isOpen()) {
+        if (!$breaker->allowRequest()) {
             return Decision::failOpen(Decision::REASON_BREAKER_OPEN);
         }
 
@@ -823,7 +823,7 @@ class Client
     private function sendOutcome(string $eventType, array $payload): EventOutcomeResult
     {
         $breaker = $this->getCircuitBreaker(CircuitBreaker::ROUTE_EVENTS);
-        if ($breaker->isOpen()) {
+        if (!$breaker->allowRequest()) {
             return EventOutcomeResult::skipped(EventOutcomeResult::REASON_BREAKER_OPEN);
         }
 

@@ -13,6 +13,10 @@ namespace Panoptid\Argus\CircuitBreaker;
  *
  * Implementations should not throw. The circuit breaker treats any failure of the
  * store as "no state" and keeps the protected call path working.
+ *
+ * Stores that can offer atomic increments, monotonic maximum updates and single-winner
+ * half-open probe leases may implement AtomicStateStoreInterface, which extends this
+ * interface.
  */
 interface StateStoreInterface
 {

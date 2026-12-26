@@ -332,6 +332,7 @@ final class ArgusClientTest extends TestCase
         self::assertFalse($argus->recordOtpVerify(self::ID));
         self::assertNull($argus->netIntel('8.8.8.8'));
         self::assertNull($argus->lookup('8.8.8.8'));
+        self::assertSame('', $argus->hmacEntity('phone', '+79000000123'));
         self::assertSame(0, $this->transport->count());
         self::assertSame([], $this->logs());
     }
@@ -845,11 +846,11 @@ final class ArgusClientTest extends TestCase
      * @param mixed $secret
      * @param mixed $version
      */
-    public function testHmacEntityNeverHashesWithEmptySecretOrInvalidVersionWhenNotStrict($secret, $version, bool $enabled): void
+    public function testHmacEntityNeverHashesWithEmptySecretOrInvalidVersionWhenEnabledAndNotStrict($secret, $version): void
     {
         $emptySecretHmac = 'v1:' . hash_hmac('sha256', 'phone:+79000000123', '');
         $argus = $this->argus([
-            'enabled' => $enabled,
+            'enabled' => true,
             'hmacSecret' => $secret,
             'hmacKeyVersion' => $version,
             'strictConfig' => false,
@@ -876,20 +877,11 @@ final class ArgusClientTest extends TestCase
      * @param mixed $secret
      * @param mixed $version
      */
-    public function testHmacEntityThrowsInvalidConfigExceptionWhenStrict($secret, $version, bool $enabled): void
+    public function testHmacEntityThrowsInvalidConfigExceptionWhenEnabledAndStrict($secret, $version): void
     {
-        if ($enabled) {
-            $argus = $this->argus(['strictConfig' => true]);
-            $argus->hmacSecret = $secret;
-            $argus->hmacKeyVersion = $version;
-        } else {
-            $argus = $this->argus([
-                'enabled' => false,
-                'hmacSecret' => $secret,
-                'hmacKeyVersion' => $version,
-                'strictConfig' => true,
-            ]);
-        }
+        $argus = $this->argus(['strictConfig' => true]);
+        $argus->hmacSecret = $secret;
+        $argus->hmacKeyVersion = $version;
 
         try {
             $argus->hmacEntity('phone', '+79000000123');
@@ -901,23 +893,64 @@ final class ArgusClientTest extends TestCase
     }
 
     /**
-     * @return array<string, array{0: mixed, 1: mixed, 2: bool}>
+     * @dataProvider invalidHmacCredentials
+     *
+     * @param mixed $secret
+     * @param mixed $version
+     */
+    public function testHmacEntityReturnsEmptyWithoutThrowingWhenDisabledEvenWithStrictConfig($secret, $version): void
+    {
+        $emptySecretHmac = 'v1:' . hash_hmac('sha256', 'phone:+79000000123', '');
+
+        foreach ([true, false] as $strictConfig) {
+            $argus = $this->argus([
+                'enabled' => false,
+                'apiKey' => '',
+                'hmacSecret' => $secret,
+                'hmacKeyVersion' => $version,
+                'strictConfig' => $strictConfig,
+            ]);
+
+            $hash = $argus->hmacEntity('phone', '+79000000123');
+
+            self::assertSame('', $hash);
+            self::assertNotSame($emptySecretHmac, $hash, 'hmacEntity() must never compute a hash keyed with ""');
+        }
+
+        self::assertSame([], $this->logs());
+    }
+
+    public function testHmacEntityStillHashesWhenDisabledIfCredentialsAreValid(): void
+    {
+        $argus = $this->argus([
+            'enabled' => false,
+            'apiKey' => '',
+            'hmacSecret' => self::SECRET,
+            'hmacKeyVersion' => 'v1',
+            'strictConfig' => true,
+        ]);
+
+        self::assertSame(self::PHONE_HASH_RU, $argus->hmacEntity('phone', '+79000000123'));
+        self::assertSame([], $this->logs());
+    }
+
+    /**
+     * @return array<string, array{0: mixed, 1: mixed}>
      */
     public static function invalidHmacCredentials(): array
     {
         return [
-            'empty secret (enabled)' => ['', 'v1', true],
-            'empty secret (disabled)' => ['', 'v1', false],
-            'getenv false secret' => [false, 'v1', false],
-            'null secret' => [null, 'v1', false],
-            'non-string secret' => [12345, 'v1', false],
-            'empty key version' => [self::SECRET, '', true],
-            'missing v prefix' => [self::SECRET, '1', true],
-            'zero key version' => [self::SECRET, 'v0', true],
-            'uppercase key version' => [self::SECRET, 'V1', true],
-            'null key version' => [self::SECRET, null, true],
-            'false key version' => [self::SECRET, false, false],
-            'integer key version' => [self::SECRET, 2, true],
+            'empty secret' => ['', 'v1'],
+            'getenv false secret' => [false, 'v1'],
+            'null secret' => [null, 'v1'],
+            'non-string secret' => [12345, 'v1'],
+            'empty key version' => [self::SECRET, ''],
+            'missing v prefix' => [self::SECRET, '1'],
+            'zero key version' => [self::SECRET, 'v0'],
+            'uppercase key version' => [self::SECRET, 'V1'],
+            'null key version' => [self::SECRET, null],
+            'false key version' => [self::SECRET, false],
+            'integer key version' => [self::SECRET, 2],
         ];
     }
 
@@ -986,10 +1019,35 @@ final class ArgusClientTest extends TestCase
         self::assertSame(3, $cache->get('argus.cb.x.fails'));
         $cache->set('argus.cb.x.fails', '4', 60);
         self::assertSame(4, $byInstance->get('argus.cb.x.fails'), 'some backends return integers as strings');
+        $cache->set('argus.cb.x.fails', -100, 60);
+        self::assertSame(0, $byInstance->get('argus.cb.x.fails'), 'corrupt negative ints are clamped to zero');
+        $cache->set('argus.cb.x.fails', '-5', 60);
+        self::assertNull($byInstance->get('argus.cb.x.fails'), 'negative numeric strings are rejected');
+        $cache->set('argus.cb.x.fails', PHP_INT_MAX, 60);
+        self::assertSame(PHP_INT_MAX, $byInstance->get('argus.cb.x.fails'));
         $cache->set('argus.cb.x.fails', ['unexpected'], 60);
         self::assertNull($byInstance->get('argus.cb.x.fails'));
         $byInstance->delete('argus.cb.x.fails');
         self::assertFalse($cache->get('argus.cb.x.fails'));
+
+        $breaker = new CircuitBreaker($byInstance, 'https://api.panoptid.online', 2, 15, null, null, self::KEY, CircuitBreaker::ROUTE_EVALUATE, 2);
+        $cache->set($breaker->getFailuresKey(), -100, 60);
+        self::assertFalse($breaker->recordFailure());
+        self::assertTrue($breaker->recordFailure());
+        $breaker->reset();
+
+        $cache->set($breaker->getFailuresKey(), PHP_INT_MAX, 60);
+        self::assertTrue($breaker->recordFailure());
+        $breaker->reset();
+
+        $cache->set($breaker->getMisconfigKey(), '-5', 60);
+        self::assertFalse($breaker->recordMisconfiguration(60));
+        self::assertTrue($breaker->recordMisconfiguration(60));
+        $breaker->reset();
+
+        $cache->set($breaker->getMisconfigKey(), PHP_INT_MAX, 60);
+        self::assertTrue($breaker->recordMisconfiguration(60));
+        $breaker->reset();
 
         $byId = new YiiCacheStateStore();
         $byId->set('argus.cb.y.open', 5, 60);
