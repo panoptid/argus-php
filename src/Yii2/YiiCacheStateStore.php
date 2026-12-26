@@ -40,10 +40,10 @@ final class YiiCacheStateStore implements StateStoreInterface
             }
             $value = $cache->get($key);
             if (is_int($value)) {
-                return $value;
+                return max(0, $value);
             }
 
-            return is_string($value) && preg_match('/\A-?[0-9]{1,18}\z/', $value) === 1 ? (int) $value : null;
+            return is_string($value) && preg_match('/\A[0-9]{1,18}\z/', $value) === 1 ? (int) $value : null;
         } catch (\Throwable $e) {
             return null;
         }

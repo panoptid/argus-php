@@ -16,14 +16,15 @@ use Panoptid\Argus\Log\LoggerAdapter;
  *  - It opens after `failureThreshold` consecutive transport errors or 5xx responses.
  *  - It opens after `misconfigurationThreshold` consecutive configuration errors
  *    (401, 403, 404), and immediately on 429 for as long as the caller asks.
- *  - When the open period ends, the first failure opens it again immediately; a
- *    success closes it for good and clears both failure counters.
+ *  - When the open period ends (half-open), an AtomicStateStoreInterface allows only a
+ *    single worker to hold the probe lease at a time; the first failure opens it again
+ *    immediately, and a success closes it for good and clears both failure counters.
  *
  * State is namespaced by the SHA-256 of the base URL and the API key (the same digest
  * the Go and .NET SDKs use) plus the optional route segment, using dot-separated keys
- * (`argus.cb.<namespace>.<route>.fails`, `.open`, `.misconfig`) that contain only
- * `[A-Za-z0-9_.]` and zero PSR-16 reserved characters. Two endpoints, two API keys, or
- * two routes sharing one cache never influence each other. A failing store is treated
+ * (`argus.cb.<namespace>.<route>.fails`, `.open`, `.misconfig`, `.probe`) that contain
+ * only `[A-Za-z0-9_.]` and zero PSR-16 reserved characters. Two endpoints, two API keys,
+ * or two routes sharing one cache never influence each other. A failing store is treated
  * as "closed" and never propagates an exception.
  *
  * The store is trusted no further than MAX_OPEN_SECONDS: an "open until" value further
@@ -45,6 +46,17 @@ final class CircuitBreaker
      * Longest period the breaker ever stays open, whatever the caller or the store says.
      */
     public const MAX_OPEN_SECONDS = 3600;
+
+    /**
+     * Upper bound applied to failure and misconfiguration counters so incrementing near
+     * PHP_INT_MAX can never wrap around or overflow to float.
+     */
+    public const MAX_FAILURE_COUNT = 1000000;
+
+    /**
+     * Lifetime of a single-winner half-open probe lease on atomic state stores.
+     */
+    public const PROBE_LEASE_SECONDS = 10;
 
     private const KEY_PREFIX = 'argus.cb.';
 
@@ -96,9 +108,9 @@ final class CircuitBreaker
         $this->store = $store;
         $this->namespace = self::namespaceFor($baseUrl, $apiKey);
         $this->route = self::normalizeRoute($route);
-        $this->failureThreshold = max(1, $failureThreshold);
+        $this->failureThreshold = max(1, min($failureThreshold, self::MAX_FAILURE_COUNT));
         $this->openSeconds = self::clampSeconds($openSeconds);
-        $this->misconfigurationThreshold = max(1, $misconfigurationThreshold);
+        $this->misconfigurationThreshold = max(1, min($misconfigurationThreshold, self::MAX_FAILURE_COUNT));
         $this->logger = $logger ?? new LoggerAdapter();
         $this->clock = $clock;
     }
@@ -146,6 +158,11 @@ final class CircuitBreaker
         return $this->keyPrefix() . '.misconfig';
     }
 
+    public function getProbeKey(): string
+    {
+        return $this->keyPrefix() . '.probe';
+    }
+
     public function isOpen(): bool
     {
         try {
@@ -159,6 +176,38 @@ final class CircuitBreaker
     }
 
     /**
+     * Checks whether an outgoing request should be attempted for this route.
+     *
+     * Returns false while the breaker is actively open. In half-open state (after the open
+     * period ends), stores implementing AtomicStateStoreInterface grant a single-winner
+     * probe lease so at most one worker probes at a time while concurrent workers fail open.
+     * Plain StateStoreInterface implementations fall back to allowing requests once the
+     * open period ends.
+     */
+    public function allowRequest(): bool
+    {
+        try {
+            $now = $this->now();
+            $openUntil = $this->readOpenUntil($now);
+            if ($openUntil === null) {
+                return true;
+            }
+            if ($openUntil > $now) {
+                return false;
+            }
+            if ($this->store instanceof AtomicStateStoreInterface
+                && ($now - $openUntil) < self::FAILURE_WINDOW_SECONDS
+            ) {
+                return $this->store->acquireProbeLease($this->getProbeKey(), self::PROBE_LEASE_SECONDS);
+            }
+
+            return true;
+        } catch (\Throwable $e) {
+            return true;
+        }
+    }
+
+    /**
      * Seconds until the breaker closes, 0 when it is closed.
      */
     public function getRemainingOpenSeconds(): int
@@ -167,7 +216,7 @@ final class CircuitBreaker
             $now = $this->now();
             $openUntil = $this->readOpenUntil($now);
 
-            return $openUntil === null ? 0 : max(0, $openUntil - $now);
+            return $openUntil === null || $openUntil <= $now ? 0 : $openUntil - $now;
         } catch (\Throwable $e) {
             return 0;
         }
@@ -175,12 +224,26 @@ final class CircuitBreaker
 
     /**
      * Records a healthy response and resets the consecutive failure counters.
+     *
+     * An in-flight success arriving while the breaker is actively open (openUntil > now)
+     * is ignored so it can never clear an active open window written by another worker.
      */
     public function recordSuccess(): void
     {
         try {
+            $now = $this->now();
+            $openUntil = $this->readOpenUntil($now);
+            if ($openUntil !== null && $openUntil > $now) {
+                return;
+            }
             $this->store->delete($this->getFailuresKey());
             $this->store->delete($this->getMisconfigKey());
+            if ($openUntil !== null) {
+                $this->store->delete($this->getOpenUntilKey());
+                if ($this->store instanceof AtomicStateStoreInterface) {
+                    $this->store->delete($this->getProbeKey());
+                }
+            }
         } catch (\Throwable $e) {
             // A failing store must not affect the caller.
         }
@@ -194,7 +257,10 @@ final class CircuitBreaker
     public function recordFailure(): bool
     {
         try {
-            $failures = ($this->store->get($this->getFailuresKey()) ?? 0) + 1;
+            $failures = $this->incrementCounter($this->getFailuresKey(), $this->failureThreshold);
+            if ($failures === null) {
+                return false;
+            }
             if ($failures >= $this->failureThreshold) {
                 $this->open($this->openSeconds);
                 if (!$this->isOpen()) {
@@ -216,7 +282,6 @@ final class CircuitBreaker
 
                 return true;
             }
-            $this->store->set($this->getFailuresKey(), $failures, self::FAILURE_WINDOW_SECONDS);
         } catch (\Throwable $e) {
             // A failing store must not affect the caller.
         }
@@ -236,7 +301,10 @@ final class CircuitBreaker
     public function recordMisconfiguration(int $openSeconds): bool
     {
         try {
-            $count = ($this->store->get($this->getMisconfigKey()) ?? 0) + 1;
+            $count = $this->incrementCounter($this->getMisconfigKey(), $this->misconfigurationThreshold);
+            if ($count === null) {
+                return false;
+            }
             if ($count >= $this->misconfigurationThreshold) {
                 $seconds = self::clampSeconds($openSeconds);
                 $this->open($seconds);
@@ -245,15 +313,15 @@ final class CircuitBreaker
                     return false;
                 }
                 // Half-open: once the period ends, a single 401/403/404 opens it again.
+                $effectiveSeconds = max($seconds, $this->getRemainingOpenSeconds());
                 $this->store->set(
                     $this->getMisconfigKey(),
                     $this->misconfigurationThreshold - 1,
-                    $seconds + self::FAILURE_WINDOW_SECONDS
+                    $effectiveSeconds + self::FAILURE_WINDOW_SECONDS
                 );
 
                 return true;
             }
-            $this->store->set($this->getMisconfigKey(), $count, self::FAILURE_WINDOW_SECONDS);
         } catch (\Throwable $e) {
             // A failing store must not affect the caller.
         }
@@ -272,16 +340,38 @@ final class CircuitBreaker
         try {
             $seconds = self::clampSeconds($seconds);
             $now = $this->now();
+            $targetOpenUntil = $now + $seconds;
             $current = $this->readOpenUntil($now);
-            if ($current === null || $current < $now + $seconds) {
-                $this->store->set($this->getOpenUntilKey(), $now + $seconds, $seconds);
+            $effectiveOpenUntil = $current !== null && $current > $targetOpenUntil
+                ? $current
+                : $targetOpenUntil;
+            $effectiveSeconds = max($seconds, $effectiveOpenUntil - $now);
+
+            if ($this->store instanceof AtomicStateStoreInterface) {
+                $this->store->setIntMax(
+                    $this->getOpenUntilKey(),
+                    $targetOpenUntil,
+                    self::MAX_OPEN_SECONDS + self::FAILURE_WINDOW_SECONDS
+                );
+            } elseif ($current === null || $current < $targetOpenUntil) {
+                $this->store->set(
+                    $this->getOpenUntilKey(),
+                    $targetOpenUntil,
+                    $seconds + self::FAILURE_WINDOW_SECONDS
+                );
             }
+
             // Half-open: once the period ends, a single failure opens the breaker again.
+            // Preserve the longer window TTL so a concurrent shorter open() cannot truncate it.
             $this->store->set(
                 $this->getFailuresKey(),
                 $this->failureThreshold - 1,
-                $seconds + self::FAILURE_WINDOW_SECONDS
+                $effectiveSeconds + self::FAILURE_WINDOW_SECONDS
             );
+
+            if ($this->store instanceof AtomicStateStoreInterface) {
+                $this->store->delete($this->getProbeKey());
+            }
         } catch (\Throwable $e) {
             // A failing store must not affect the caller.
         }
@@ -296,9 +386,32 @@ final class CircuitBreaker
             $this->store->delete($this->getOpenUntilKey());
             $this->store->delete($this->getFailuresKey());
             $this->store->delete($this->getMisconfigKey());
+            if ($this->store instanceof AtomicStateStoreInterface) {
+                $this->store->delete($this->getProbeKey());
+            }
         } catch (\Throwable $e) {
             // A failing store must not affect the caller.
         }
+    }
+
+    private function incrementCounter(string $key, int $threshold): ?int
+    {
+        if ($this->store instanceof AtomicStateStoreInterface) {
+            $next = $this->store->increment($key, self::FAILURE_WINDOW_SECONDS, self::MAX_FAILURE_COUNT);
+            if ($next === null) {
+                return null;
+            }
+
+            return max(1, min($next, self::MAX_FAILURE_COUNT));
+        }
+
+        $current = max(0, $this->store->get($key) ?? 0);
+        $next = $current >= self::MAX_FAILURE_COUNT ? self::MAX_FAILURE_COUNT : $current + 1;
+        if ($next < $threshold) {
+            $this->store->set($key, $next, self::FAILURE_WINDOW_SECONDS);
+        }
+
+        return $next;
     }
 
     private function keyPrefix(): string
@@ -329,7 +442,10 @@ final class CircuitBreaker
     private function readOpenUntil(int $now): ?int
     {
         $openUntil = $this->store->get($this->getOpenUntilKey());
-        if ($openUntil !== null && $openUntil > $now + self::MAX_OPEN_SECONDS) {
+        if ($openUntil === null || $openUntil < 0) {
+            return null;
+        }
+        if ($openUntil > $now + self::MAX_OPEN_SECONDS) {
             // No period this SDK opens is that long: the clock jumped back or the entry is
             // corrupt. Rewrite it, so that the breaker closes at the latest in an hour.
             $openUntil = $now + self::MAX_OPEN_SECONDS;

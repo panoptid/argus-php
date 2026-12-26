@@ -15,14 +15,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   and Yii3 `config/params.php`.
 - Optional `$route` parameter on `Client::getCircuitBreaker(string $route = CircuitBreaker::ROUTE_EVALUATE)`
   to inspect per-route circuit breakers (`evaluate`, `events`, `netintel`).
+- Optional `AtomicStateStoreInterface` (extending `StateStoreInterface`) implemented by
+  `ApcuStateStore` via `apcu_add()`, `apcu_inc()` and `apcu_cas()`, plus
+  `CircuitBreaker::allowRequest()`, `CircuitBreaker::getProbeKey()`,
+  `CircuitBreaker::MAX_FAILURE_COUNT` and `CircuitBreaker::PROBE_LEASE_SECONDS`, to provide
+  atomic failure/misconfiguration counting, monotonic open-window updates and a single-winner
+  half-open probe lease (`argus.cb.<namespace>.<route>.probe`) across PHP-FPM workers while
+  preserving full backwards compatibility with plain `StateStoreInterface` implementations.
 
 ### Changed
 
 - Circuit breakers are now isolated per route (`evaluate`, `events`, `netintel`) with
   PSR-16-safe dot-separated cache keys (`argus.cb.<namespace>.<route>.fails`, `.open`,
-  `.misconfig`), so rate limits or failures on `/v1/netintel` or `/v1/events` never open
-  or reset the `/v1/evaluate` breaker, and `202` responses on `/v1/events` never reset
-  `/v1/evaluate` failure streaks.
+  `.misconfig`, `.probe`), so rate limits or failures on `/v1/netintel` or `/v1/events`
+  never open or reset the `/v1/evaluate` breaker, and `202` responses on `/v1/events`
+  never reset `/v1/evaluate` failure streaks.
 - HTTP 429 `Retry-After` backoff now defaults to a 30-second cap (configurable via
   `breakerMaxRetryAfter`, previously hard-coded at 300 s).
 - HTTP 401/403/404 responses now require 2 consecutive failures by default (configurable
@@ -34,9 +41,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - `Yii2\ArgusClient::hmacEntity()` now delegates credential validation to `EntityHasher`
   and never silently hashes with an empty secret or invalid `hmacKeyVersion`. When
-  `strictConfig` is `true`, invalid credentials throw `yii\base\InvalidConfigException`;
-  when `strictConfig` is `false`, the configuration error is logged and an empty string
-  is returned.
+  the component is enabled and `strictConfig` is `true`, invalid credentials throw
+  `yii\base\InvalidConfigException`; when enabled with `strictConfig` `false`, the
+  configuration error is logged and an empty string is returned; when `enabled` is
+  `false`, an empty string is returned without throwing or logging even if `strictConfig`
+  is `true`.
+- Clamped corrupt negative and overflowing (`PHP_INT_MAX`) failure and misconfiguration
+  counts in `CircuitBreaker`, `ApcuStateStore`, `Psr16StateStore` and `YiiCacheStateStore`
+  so negative cache values cannot suppress opening and increments never overflow to float.
+- Prevented concurrent shorter `CircuitBreaker::open()` calls from shortening an active
+  longer open window or its half-open TTL, and prevented in-flight `recordSuccess()` calls
+  arriving while a breaker is actively open from clearing the active open window.
 
 ## [2.2.0] - 2026-12-22
 
