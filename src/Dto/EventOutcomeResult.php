@@ -19,7 +19,13 @@ final class EventOutcomeResult
     public const REASON_BREAKER_OPEN = 'breaker_open';
     public const REASON_TRANSPORT_ERROR = 'transport_error';
     public const REASON_RATE_LIMITED = 'rate_limited';
-    public const REASON_EXCEPTION = 'exception';
+    public const REASON_INVALID_RESPONSE = 'invalid_response';
+    public const REASON_INTERNAL_ERROR = 'internal_error';
+
+    /**
+     * @deprecated Use self::REASON_INTERNAL_ERROR ('internal_error').
+     */
+    public const REASON_EXCEPTION = self::REASON_INTERNAL_ERROR;
 
     private bool $accepted;
 
@@ -46,6 +52,14 @@ final class EventOutcomeResult
     public static function accepted(bool $deduplicated = false): self
     {
         return new self(true, $deduplicated, 202, false, null);
+    }
+
+    /**
+     * Builds a result from a valid structured 202 response of POST /v1/events.
+     */
+    public static function fromResponse(bool $accepted, bool $deduplicated = false): self
+    {
+        return new self($accepted, $deduplicated, 202, false, null);
     }
 
     /**

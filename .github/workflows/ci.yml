@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   tests:
-    name: PHP ${{ matrix.php }}
+    name: PHP ${{ matrix.php }} (${{ matrix.dependencies }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # A PHP version marked experimental reports its result without failing the workflow.
@@ -23,7 +23,12 @@ jobs:
       fail-fast: false
       matrix:
         php: ['7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5']
+        dependencies: ['highest']
         experimental: [false]
+        include:
+          - php: '7.4'
+            dependencies: 'lowest'
+            experimental: false
 
     steps:
       - name: Check out
@@ -58,12 +63,20 @@ jobs:
           done < <(find src tests config tools bin -type f \( -name '*.php' -o -name 'argus-doctor' \) -print0)
           exit "$status"
 
-      - name: Install dependencies
+      - name: Install dependencies (highest)
+        if: matrix.dependencies == 'highest'
         # No lock file is committed: each PHP version resolves the newest dependencies it supports.
-        run: composer update --no-interaction --no-progress --prefer-dist
+        run: composer update --no-interaction --no-progress --prefer-dist --no-scripts
+
+      - name: Install dependencies (lowest)
+        if: matrix.dependencies == 'lowest'
+        run: composer update --prefer-lowest --no-interaction --no-progress --prefer-dist --no-scripts
 
       - name: Run the test suite
         run: vendor/bin/phpunit
+
+      - name: Run the test suite without APCu
+        run: php -d apc.enable_cli=0 vendor/bin/phpunit
 
       - name: Run argus-doctor (local checks)
         run: php bin/argus-doctor --no-network
@@ -88,7 +101,10 @@ jobs:
           tools: composer:v2
 
       - name: Install dependencies
-        run: composer update --no-interaction --no-progress --prefer-dist
+        run: composer update --no-interaction --no-progress --prefer-dist --no-scripts
+
+      - name: Audit dependencies
+        run: composer audit --no-interaction
 
       - name: Run PHPStan (level 8, analysed as PHP 7.4)
         run: vendor/bin/phpstan analyse --no-progress

@@ -25,7 +25,12 @@ final class Decision
     public const REASON_INVALID_RESPONSE = 'invalid_response';
     public const REASON_TRANSPORT_ERROR = 'transport_error';
     public const REASON_RATE_LIMITED = 'rate_limited';
-    public const REASON_EXCEPTION = 'exception';
+    public const REASON_INTERNAL_ERROR = 'internal_error';
+
+    /**
+     * @deprecated Use self::REASON_INTERNAL_ERROR ('internal_error').
+     */
+    public const REASON_EXCEPTION = self::REASON_INTERNAL_ERROR;
 
     private const UUID_V7 = '/\A[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/';
 
@@ -86,9 +91,14 @@ final class Decision
      */
     public static function fromResponse(array $body): self
     {
+        $decision = $body['decision'] ?? null;
+        if (!self::isValidAction($decision)) {
+            return self::failOpen(self::REASON_INVALID_RESPONSE);
+        }
+
         $self = new self();
         $self->raw = $body;
-        $self->decision = self::action($body['decision'] ?? null);
+        $self->decision = self::action($decision);
 
         $id = $body['decision_id'] ?? null;
         $self->decisionId = is_string($id) && self::isDecisionId($id) ? $id : null;
@@ -144,6 +154,16 @@ final class Decision
         $self->failOpenReason = $reason;
 
         return $self;
+    }
+
+    /**
+     * Whether $value is one of the enforced verdict values ("allow", "challenge" or "block").
+     *
+     * @param mixed $value
+     */
+    public static function isValidAction($value): bool
+    {
+        return in_array($value, [self::ALLOW, self::CHALLENGE, self::BLOCK], true);
     }
 
     /**

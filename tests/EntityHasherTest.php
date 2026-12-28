@@ -161,4 +161,19 @@ final class EntityHasherTest extends TestCase
         var_dump($hasher);
         self::assertStringNotContainsString(self::SECRET, (string) ob_get_clean());
     }
+
+    public function testRefusesSerialization(): void
+    {
+        $hasher = new EntityHasher(self::SECRET, 'v3');
+
+        try {
+            serialize($hasher);
+            self::fail('Expected LogicException');
+        } catch (\LogicException $e) {
+            self::assertStringNotContainsString(self::SECRET, $e->getMessage());
+        }
+
+        $this->expectException(\LogicException::class);
+        unserialize('O:' . strlen(EntityHasher::class) . ':"' . EntityHasher::class . '":0:{}');
+    }
 }

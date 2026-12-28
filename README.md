@@ -189,7 +189,7 @@ What the component does for you:
   is fixed. Set `'strictConfig' => true` to have `init()` throw
   `yii\base\InvalidConfigException` instead, for example in CI or in a deploy check.
 
-It also exposes `netIntel(string $ip): ?array`, `lookup(string $ip): ?array`,
+It also exposes `netIntel(string $ip): ?array`, `lookup(string $ip, array $options = []): ?array`,
 `normalizeE164()`, `safePhonePrefix()`, `resolveCountryIso()`, `hmacEntity()` and
 `getCoreClient()` (the framework-agnostic `Panoptid\Argus\Client`).
 
@@ -478,12 +478,12 @@ with `isFailOpen() === true`, a `null` decision id, and a reason:
 | No valid client IP | `invalid_ip` | warning | untouched |
 | Timeout, DNS, TLS or connection error | `transport_error` | warning | counts as a failure |
 | HTTP 5xx, or an unexpected redirect | `http_503`, ... | warning | counts as a failure |
-| HTTP 200 that is not a decision | `invalid_response` | warning | counts as a failure |
+| HTTP 200 that is not a decision | `invalid_response` | warning | counts as a failure (empty/unknown verdict strings leave the breaker untouched) |
 | HTTP 401, 403 or 404 | `http_401`, ... | **error** | opens that route's breaker for `breakerMisconfigOpenSeconds` after `breakerMisconfigurationThreshold` consecutive responses (default 2) |
 | HTTP 429 | `rate_limited` | warning | opens that route's breaker for the `Retry-After` time, capped at `breakerMaxRetryAfter` (default 30 s) |
 | Other 4xx (422 validation, 409 conflict) | `http_422`, ... | **error** | untouched (Argus is healthy; the request is wrong) |
 | Breaker is open | `breaker_open` | none | no network call is made on that route (`lookup()` excepted, see below) |
-| Anything unexpected inside the SDK | `exception` | error | untouched |
+| Anything unexpected inside the SDK | `internal_error` | error | untouched |
 
 A rejected API key or a wrong `baseUrl` is the dangerous case: everything keeps
 working and nothing is protected. The SDK reports every 401, 403 or 404 at `error`
@@ -592,6 +592,7 @@ if ($intel !== null && ($intel->isTor() || $intel->getNetTypeKind() === 'hosting
 }
 
 $geo = $argus->lookup('203.0.113.7');       // ?array, public route, no API key is sent
+$geoRu = $argus->lookup('203.0.113.7', ['locale' => 'ru', 'extended' => true]);
 ```
 
 `NetIntel` exposes `getCountryIso()`, `getCity()`, `getLatitude()`, `getLongitude()`,
@@ -599,6 +600,7 @@ $geo = $argus->lookup('203.0.113.7');       // ?array, public route, no API key 
 `isTor()`, `isCloud()`, `getCloudProvider()`, `getPeeringType()`,
 `getDegradedSignals()`, `isPrivateIp()` and `toArray()`. Both methods return `null`
 for anything that is not an IP address. IPv6 addresses are sent as they are.
+`lookup()` accepts optional `'locale'` (string) and `'extended'` (`bool`) options.
 
 ## Privacy and hashing
 
@@ -753,11 +755,13 @@ $argus = new Client($config, null, null, static function (string $level, string 
 Without a logger, only `error` records are written, through PHP's `error_log()`.
 
 Whatever the sink, the SDK masks the configured API key and HMAC secret, anything that
-looks like a bearer token or an Argus key, and every run of 9 to 15 digits, before a
-record leaves it. Response bodies are never logged; of a validation error only the
-`field:code` pairs are. `Config`, `Client` and the Yii2 component redact their
-secrets in `var_dump()`, and secret parameters are marked `#[\SensitiveParameter]`,
-so they do not appear in stack traces on PHP 8.2 and later.
+looks like a bearer token or an Argus key, formatted or plain phone numbers (9 to 15
+digits), and 8+ digit integer context values before a record leaves it. Response bodies
+are never logged; of a validation error only the `field:code` pairs are. `Config`,
+`EntityHasher`, `LoggerAdapter`, `Client` and the Yii2 component redact their secrets
+in `var_dump()` and refuse PHP `serialize()` (`\LogicException`), and secret parameters
+are marked `#[\SensitiveParameter]`, so they do not appear in stack traces on PHP 8.2
+and later.
 
 In Yii2, also apply the [`maskVars` setting above](#keep-secrets-out-of-yii2-logs).
 
@@ -808,9 +812,12 @@ What it checks:
   fail-open.
 
 Options: `--base-url=URL`, `--samples=N` (3 to 100), `--no-network`, `--json`,
-`--help`. Secrets are read from the environment only (`ARGUS_API_KEY`,
+`--version`, `--help`. Secrets are read from the environment only (`ARGUS_API_KEY`,
 `ARGUS_HMAC_SECRET`, `ARGUS_HMAC_KEY_VERSION`, `ARGUS_BASE_URL`) and are never printed.
 A refused `--base-url` is printed with its credentials, query and fragment redacted.
+`--json` emits the canonical cross-SDK schema v2 (`schema_version: 2`, `sdk`,
+`version`, `base_url`, `ok`, `checks`, and optional `latency_ms` and
+`recommended_timeouts_ms` objects omitted when network checks are skipped or fail).
 Exit status: 0 when no check failed, 1 otherwise, 2 on a usage error or when the
 report cannot be printed. Run it on the production host, as the user PHP runs as.
 

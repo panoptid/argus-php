@@ -11,12 +11,20 @@ Security fixes are released as patch versions of the latest minor release.
 
 ## Reporting a vulnerability
 
-Please do **not** open a public issue for a security problem.
+**Please do not report security vulnerabilities through public GitHub issues.**
 
-Report it privately through GitHub: open the
-[Security tab](https://github.com/panoptid/argus-php/security) of this repository and
-choose "Report a vulnerability". If that form is not available to you, open a public
-issue that only asks for a private contact, without any detail of the problem.
+Instead, please report them privately using one of the following channels:
+
+1. **GitHub Security Advisories (preferred):** Open a private vulnerability report
+   directly in this repository under the
+   [Security tab](https://github.com/panoptid/argus-php/security)
+   (**Security → Advisories → Report a vulnerability**).
+2. **Email:** Send the report to
+   [security@panoptid.online](mailto:security@panoptid.online). This address is
+   reserved for vulnerability reports.
+
+Please do not submit security reports through the pilot request form on
+panoptid.online.
 
 Include, as far as you can:
 
@@ -27,9 +35,11 @@ Include, as far as you can:
 Never include a real API key, HMAC secret, phone number or customer data. If a
 credential was exposed, rotate it first.
 
-You can expect an acknowledgement within three working days and a status update
-within ten. We will agree on a disclosure date with you and credit you in the release
-notes unless you prefer otherwise.
+### Response expectations
+
+- Acknowledgement within **48 hours**
+- Coordinated disclosure once a fix and release are available (and credit in the
+  release notes unless you prefer otherwise)
 
 ## Scope
 
@@ -45,8 +55,10 @@ In scope: this package, meaning the client, the Yii2 and Yii3 adapters and the
 - a way to make a public method throw or block beyond its timeout, turning an Argus
   outage into an outage of the application.
 
-Out of scope here: the Argus service itself and the PanoptID websites. Report those to
-PanoptID through your usual support contact.
+Out of scope here: the Argus service itself and the PanoptID websites. Report those
+privately to [security@panoptid.online](mailto:security@panoptid.online) or follow the
+organization security policy in
+[`panoptid/.github/SECURITY.md`](https://github.com/panoptid/.github/blob/main/SECURITY.md).
 
 ## What the SDK does to protect you
 
@@ -57,7 +69,7 @@ PanoptID through your usual support contact.
   control characters are dropped; over-long or unsafe idempotency keys and event ids
   are replaced by their SHA-256.
 - Secrets are masked in log records, in `var_dump()` output and, on PHP 8.2 and later,
-  in stack traces.
+  in stack traces; secret-bearing objects refuse PHP serialization (`serialize()`).
 
 ## Your part
 

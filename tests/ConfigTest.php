@@ -333,6 +333,22 @@ final class ConfigTest extends TestCase
         }
     }
 
+    public function testRefusesSerialization(): void
+    {
+        $config = new Config(self::KEY, self::SECRET);
+
+        try {
+            serialize($config);
+            self::fail('Expected LogicException');
+        } catch (\LogicException $e) {
+            self::assertStringNotContainsString(self::KEY, $e->getMessage());
+            self::assertStringNotContainsString(self::SECRET, $e->getMessage());
+        }
+
+        $this->expectException(\LogicException::class);
+        unserialize('O:' . strlen(Config::class) . ':"' . Config::class . '":0:{}');
+    }
+
     public function testSensitiveConstructorArgumentsAreHiddenFromStackTraces(): void
     {
         if (PHP_VERSION_ID < 80200) {

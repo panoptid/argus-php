@@ -7,6 +7,67 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Optional `$options` parameter on `Client::lookup(string $ip, array $options = [])` and
+  `Yii2\ArgusClient::lookup(string $ip, array $options = [])` supporting `'locale'`
+  (validated BCP-47 tag) and `'extended'` (`bool` -> `extended=1`).
+- `--version` option on `bin/argus-doctor` printing `argus-doctor <version>`.
+- `Decision::REASON_INTERNAL_ERROR` (`'internal_error'`), `Decision::isValidAction()`,
+  `EventOutcomeResult::REASON_INTERNAL_ERROR` (`'internal_error'`),
+  `EventOutcomeResult::REASON_INVALID_RESPONSE` (`'invalid_response'`), and
+  `EventOutcomeResult::fromResponse()`.
+
+### Changed
+
+- **Breaking (telemetry/wire reason value):** Fail-open / error reason for unexpected
+  internal exceptions changed from `'exception'` to `'internal_error'`
+  (`Decision::REASON_INTERNAL_ERROR`, `EventOutcomeResult::REASON_INTERNAL_ERROR`) to
+  match the Go, TypeScript and .NET SDKs. `Decision::REASON_EXCEPTION` and
+  `EventOutcomeResult::REASON_EXCEPTION` are kept as deprecated aliases pointing to
+  `REASON_INTERNAL_ERROR` (`'internal_error'`).
+- **Breaking (`argus-doctor --json`):** `argus-doctor --json` (`Doctor::toJson()`) now
+  emits the canonical cross-SDK JSON schema v2 (`schema_version: 2`, `sdk: "argus-php"`,
+  `version`, `base_url`, `ok`, `checks`, and optional `latency_ms` and
+  `recommended_timeouts_ms` objects omitted when null).
+- Aligned `SECURITY.md` with the organization security policy (GitHub Security
+  Advisories and `security@panoptid.online`, no public-issue fallback, 48-hour
+  acknowledgement SLA).
+- Hardened CI workflow with `composer update --no-scripts`, `composer audit`, a
+  `--prefer-lowest` dependency floor leg on PHP 7.4, and a non-APCu
+  (`apc.enable_cli=0`) test run.
+
+### Fixed
+
+- `POST /v1/events` HTTP 202 now decodes and validates the JSON body: non-JSON or
+  malformed 202 responses fail with `EventOutcomeResult::REASON_INVALID_RESPONSE` and
+  record a breaker failure, while valid `{"accepted": false}` responses honestly return
+  `isAccepted() === false`.
+- `POST /v1/evaluate` HTTP 200 now rejects empty or unknown `decision` verdicts (`""`,
+  `"foo"`, anything outside `allow`/`challenge`/`block`) by returning a fail-open
+  `Decision` (`isFailOpen() === true`, reason `invalid_response`) without tripping the
+  circuit breaker.
+- `CurlTransport` now clears response headers on each `HTTP/` status line (preventing
+  `100 Continue` / `1xx` interim header leakage) and aborts transfers whose cumulative
+  response headers exceed 64 KiB (`65536` bytes) or `256` lines.
+- `LoggerAdapter` now sorts configured secrets longest-first (preventing overlapping
+  prefix secrets from leaving suffixes unredacted), redacts formatted phone numbers and
+  hyphen-preceded digit runs, and redacts 8+ digit integer/float context values while
+  keeping small numeric fields (status codes, timeouts, counts) intact.
+- `Doctor::probe()` now parses HTTP `Date` headers via `DateTimeImmutable::createFromFormat`
+  without PHP warnings and sanitizes transport error strings.
+
+### Security
+
+- Implemented `__serialize()` and `__unserialize()` throwing `\LogicException` on
+  `Config`, `EntityHasher`, `LoggerAdapter`, `Client` and `Yii2\ArgusClient` to prevent
+  cleartext credential leakage via PHP `serialize()`.
+- Added `#[\SensitiveParameter]` to `Client::resolveIp()`, `Client::scalarString()` and
+  `ContextSanitizer::sanitize()`.
+- Hardened `bin/argus-doctor` to strip option values after `=` and strip terminal
+  escape/control/Bidi sequences before echoing unknown options to STDERR, and hardened
+  `Doctor::redactUrl()` against C1 controls, Bidi overrides and `arg_*` tokens.
+
 ## [2.3.0] - 2026-12-27
 
 ### Added

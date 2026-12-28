@@ -292,6 +292,32 @@ final class ClientNetIntelTest extends ClientTestCase
         self::assertStringNotContainsString(self::KEY, (string) json_encode($request));
     }
 
+    public function testLookupSupportsLocaleAndExtendedOptions(): void
+    {
+        $body = ['ip' => self::IP, 'country' => ['iso_code' => 'ID']];
+        $this->transport->always(self::json($body));
+        $client = $this->client();
+
+        self::assertSame($body, $client->lookup(self::IP, ['locale' => 'ru', 'extended' => true]));
+        self::assertSame('https://api.panoptid.online/lookup/' . self::IP . '?extended=1&locale=ru', $this->transport->last()['url']);
+        self::assertSame(['Accept' => 'application/json'], $this->transport->last()['headers']);
+
+        $client->lookup(self::IP, ['locale' => ' pt-BR ']);
+        self::assertSame('https://api.panoptid.online/lookup/' . self::IP . '?locale=pt-BR', $this->transport->last()['url']);
+
+        $client->lookup(self::IP, ['extended' => true]);
+        self::assertSame('https://api.panoptid.online/lookup/' . self::IP . '?extended=1', $this->transport->last()['url']);
+
+        $client->lookup('2001:db8::1', ['locale' => 'ru', 'extended' => true]);
+        self::assertSame('https://api.panoptid.online/lookup/2001:db8::1?extended=1&locale=ru', $this->transport->last()['url']);
+
+        // Malformed or injection-attempt locales are omitted fail-open.
+        foreach (['', '   ', 'ru&evil=1', "ru\r\nX-Injected: 1", '../../v1/evaluate', 123] as $badLocale) {
+            $client->lookup(self::IP, ['locale' => $badLocale, 'extended' => false]);
+            self::assertSame('https://api.panoptid.online/lookup/' . self::IP, $this->transport->last()['url']);
+        }
+    }
+
     /**
      * @dataProvider lookupNonAnswers
      */

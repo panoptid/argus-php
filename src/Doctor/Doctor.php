@@ -29,6 +29,9 @@ final class Doctor
     public const WARN = 'warn';
     public const FAIL = 'fail';
 
+    public const JSON_SCHEMA_VERSION = 2;
+    public const SDK_NAME = 'argus-php';
+
     /**
      * Golden vector of the hashing specification (see the README).
      */
@@ -92,6 +95,7 @@ final class Doctor
      *     version: string,
      *     baseUrl: string,
      *     checks: list<array{id: string, status: string, message: string}>,
+     *     latencyMs: array{cold_connect_p95: int, cold_total_p95: int}|null,
      *     recommendation: array{connectTimeoutMs: int, timeoutMs: int, eventsTimeoutMs: int}|null,
      *     ok: bool
      * }
@@ -112,6 +116,7 @@ final class Doctor
         $network = ($options['network'] ?? true) !== false;
 
         $checks = [];
+        $latencyMs = null;
         $recommendation = null;
 
         $checks[] = $this->checkPhp();
@@ -145,6 +150,7 @@ final class Doctor
             foreach ($probe['checks'] as $check) {
                 $checks[] = $check;
             }
+            $latencyMs = $probe['latencyMs'];
             $recommendation = $probe['recommendation'];
         }
 
@@ -159,6 +165,7 @@ final class Doctor
             'version' => Client::VERSION,
             'baseUrl' => $normalizedBaseUrl ?? self::redactUrl($baseUrl),
             'checks' => $checks,
+            'latencyMs' => $latencyMs,
             'recommendation' => $recommendation,
             'ok' => $ok,
         ];
@@ -246,11 +253,22 @@ final class Doctor
 
     /**
      * Makes a URL that was refused safe to print: credentials ("user:password@"), the
-     * query string and the fragment are replaced by [REDACTED], control characters are
-     * percent-encoded, and the result is cut to 200 bytes.
+     * query string, the fragment and Argus tokens are redacted, C1/Bidi controls are
+     * stripped, C0 control characters are percent-encoded, and the result is cut to 200 bytes.
      */
     public static function redactUrl(string $url): string
     {
+        // Strip C1 CSI sequences, C1 control characters and Bidi / Format (Cf) overrides
+        // (byte-level first so invalid UTF-8 never drops the rest of the URL).
+        $url = (string) preg_replace(
+            '/\xC2\x9B[\x30-\x3F]*[\x20-\x2F]*[\x40-\x7E]|\xC2[\x80-\x9F]|\xE2\x80[\x8E\x8F\xAA-\xAE]|\xE2\x81[\xA6-\xA9]|\xD8\x9C/',
+            '',
+            $url
+        );
+        $unicodeCleaned = preg_replace('/\p{Cf}/u', '', $url);
+        if (is_string($unicodeCleaned)) {
+            $url = $unicodeCleaned;
+        }
         $url = (string) preg_replace_callback(
             '/[\x00-\x1F\x7F]/',
             static function (array $match): string {
@@ -260,13 +278,93 @@ final class Doctor
         );
         $url = (string) preg_replace('#\A((?:[A-Za-z][A-Za-z0-9+.\-]*:)?//)?[^/?\#]*@#', '$1[REDACTED]@', $url);
         $url = (string) preg_replace('/[?#].*\z/s', '?[REDACTED]', $url);
+        $url = (string) preg_replace('/\barg_[A-Za-z0-9_\-]{6,}/', '[REDACTED_KEY]', $url);
 
         return strlen($url) > 200 ? substr($url, 0, 200) . '...' : $url;
     }
 
     /**
-     * Encodes a report for --json. Invalid UTF-8 (in an endpoint given on the command
-     * line) is replaced by U+FFFD instead of making the whole report unencodable.
+     * Sanitizes untrusted transport, server or CLI text before printing it to a terminal:
+     * masks configured secrets, Bearer tokens and Argus keys, strips ANSI escape sequences,
+     * C0/C1 control characters and Unicode Bidi/Format characters, and bounds length.
+     *
+     * @param list<string> $secrets
+     */
+    public static function sanitizeText(
+        string $text,
+        #[\SensitiveParameter]
+        array $secrets = [],
+        int $maxBytes = 200
+    ): string {
+        $escapePatterns = [
+            '/\x1B\][^\x07\x1B]*(?:\x07|\x1B\x5C)/',
+            '/(?:\x1B\[|\xC2\x9B)[\x30-\x3F]*[\x20-\x2F]*[\x40-\x7E]/',
+            '/\x1B[\x40-\x5F]/',
+        ];
+        foreach ($escapePatterns as $pattern) {
+            $replaced = preg_replace($pattern, '', $text);
+            if (is_string($replaced)) {
+                $text = $replaced;
+            }
+        }
+
+        $text = str_replace(["\r", "\n", "\t"], ' ', $text);
+        $text = (string) preg_replace(
+            '/[\x00-\x1F\x7F]|\xC2[\x80-\x9F]|\xE2\x80[\x8E\x8F\xAA-\xAE]|\xE2\x81[\xA6-\xA9]|\xD8\x9C/',
+            '',
+            $text
+        );
+        $unicodeCleaned = preg_replace('/\p{Cf}/u', '', $text);
+        if (is_string($unicodeCleaned)) {
+            $text = $unicodeCleaned;
+        }
+
+        $masked = [];
+        foreach ($secrets as $secret) {
+            if (is_string($secret) && strlen($secret) >= 6 && !in_array($secret, $masked, true)) {
+                $masked[] = $secret;
+            }
+        }
+        if ($masked !== []) {
+            usort($masked, static function (string $a, string $b): int {
+                return strlen($b) <=> strlen($a);
+            });
+            $text = str_replace($masked, '[REDACTED]', $text);
+        }
+
+        $secretPatterns = [
+            '/\bBearer\s+[^\s"\',;]+/i' => 'Bearer [REDACTED]',
+            '/\barg_[A-Za-z0-9_\-]{6,}/' => '[REDACTED_KEY]',
+        ];
+        foreach ($secretPatterns as $pattern => $replacement) {
+            $replaced = preg_replace($pattern, $replacement, $text);
+            if (is_string($replaced)) {
+                $text = $replaced;
+            }
+        }
+
+        return strlen($text) > $maxBytes ? substr($text, 0, $maxBytes) . '...' : $text;
+    }
+
+    /**
+     * Strips option values after "=" and sanitizes terminal controls/secrets before
+     * echoing an unknown or invalid CLI argument to STDERR.
+     */
+    public static function sanitizeCliArgument(string $argument): string
+    {
+        $eq = strpos($argument, '=');
+        if ($eq !== false) {
+            $argument = $eq > 0 ? substr($argument, 0, $eq) : '=';
+        }
+
+        return self::sanitizeText($argument, [], 64);
+    }
+
+    /**
+     * Encodes a report for --json using the canonical cross-SDK schema v2.
+     *
+     * Invalid UTF-8 (in an endpoint given on the command line) is replaced by U+FFFD
+     * instead of making the whole report unencodable.
      *
      * @param array<string, mixed> $report
      *
@@ -274,7 +372,46 @@ final class Doctor
      */
     public static function toJson(array $report): ?string
     {
-        $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+        $version = $report['version'] ?? null;
+        $baseUrl = $report['baseUrl'] ?? ($report['base_url'] ?? null);
+        $checks = $report['checks'] ?? null;
+
+        $payload = [
+            'schema_version' => self::JSON_SCHEMA_VERSION,
+            'sdk' => self::SDK_NAME,
+            'version' => is_string($version) ? $version : Client::VERSION,
+            'base_url' => is_string($baseUrl) ? $baseUrl : '',
+            'ok' => ($report['ok'] ?? false) === true,
+            'checks' => is_array($checks) ? array_values($checks) : [],
+        ];
+
+        $latency = $report['latencyMs'] ?? null;
+        if (is_array($latency)) {
+            $connectP95 = $latency['cold_connect_p95'] ?? null;
+            $totalP95 = $latency['cold_total_p95'] ?? null;
+            if (is_numeric($connectP95) && is_numeric($totalP95)) {
+                $payload['latency_ms'] = [
+                    'cold_connect_p95' => (int) round((float) $connectP95),
+                    'cold_total_p95' => (int) round((float) $totalP95),
+                ];
+            }
+        }
+
+        $recommendation = $report['recommendation'] ?? null;
+        if (is_array($recommendation)) {
+            $connectTimeout = $recommendation['connectTimeoutMs'] ?? null;
+            $evalTimeout = $recommendation['timeoutMs'] ?? null;
+            $eventsTimeout = $recommendation['eventsTimeoutMs'] ?? null;
+            if (is_numeric($connectTimeout) && is_numeric($evalTimeout) && is_numeric($eventsTimeout)) {
+                $payload['recommended_timeouts_ms'] = [
+                    'connect_timeout' => (int) $connectTimeout,
+                    'eval_timeout' => (int) $evalTimeout,
+                    'events_timeout' => (int) $eventsTimeout,
+                ];
+            }
+        }
+
+        $json = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
 
         return is_string($json) ? $json : null;
     }
@@ -286,6 +423,7 @@ final class Doctor
      *     version: string,
      *     baseUrl: string,
      *     checks: list<array{id: string, status: string, message: string}>,
+     *     latencyMs?: array{cold_connect_p95: int, cold_total_p95: int}|null,
      *     recommendation: array{connectTimeoutMs: int, timeoutMs: int, eventsTimeoutMs: int}|null,
      *     ok: bool
      * } $report
@@ -515,6 +653,7 @@ final class Doctor
      *
      * @return array{
      *     checks: list<array{id: string, status: string, message: string}>,
+     *     latencyMs: array{cold_connect_p95: int, cold_total_p95: int}|null,
      *     recommendation: array{connectTimeoutMs: int, timeoutMs: int, eventsTimeoutMs: int}|null
      * }
      */
@@ -525,8 +664,10 @@ final class Doctor
         int $samples
     ): array {
         $headers = ['Accept' => 'application/json'];
+        $secrets = [];
         if ($apiKey !== '') {
             $headers['Authorization'] = 'Bearer ' . $apiKey;
+            $secrets[] = $apiKey;
         }
 
         $tlsConnect = [];
@@ -557,7 +698,7 @@ final class Doctor
             }
 
             if ($response->isTransportError()) {
-                $errors[] = $response->getError();
+                $errors[] = self::sanitizeText($response->getError(), $secrets);
                 continue;
             }
 
@@ -579,8 +720,8 @@ final class Doctor
 
             $date = $response->getHeader('Date');
             if ($date !== null) {
-                $serverTime = strtotime($date);
-                if ($serverTime !== false) {
+                $serverTime = self::parseHttpDate($date);
+                if ($serverTime !== null) {
                     $skew = (int) ($this->clock)() - $serverTime;
                 }
             }
@@ -595,7 +736,7 @@ final class Doctor
                 sprintf('No HTTP response from %s in %d attempt(s): %s', $baseUrl, $samples, $reason)
             );
 
-            return ['checks' => $checks, 'recommendation' => null];
+            return ['checks' => $checks, 'latencyMs' => null, 'recommendation' => null];
         }
 
         $failed = count($errors);
@@ -610,17 +751,24 @@ final class Doctor
             )
         );
 
+        $latencyMs = null;
         $recommendation = null;
         if ($total !== []) {
+            $connectP95 = self::percentile($tlsConnect, 95.0);
+            $totalP95 = self::percentile($total, 95.0);
+            $latencyMs = [
+                'cold_connect_p95' => (int) round($connectP95),
+                'cold_total_p95' => (int) round($totalP95),
+            ];
             $checks[] = self::check(
                 'latency',
                 self::INFO,
                 sprintf(
                     'Cold request: connect+TLS p50 %.0f ms, p95 %.0f ms; total p50 %.0f ms, p95 %.0f ms; network round trip ~%.0f ms.',
                     self::percentile($tlsConnect, 50.0),
-                    self::percentile($tlsConnect, 95.0),
+                    $connectP95,
                     self::percentile($total, 50.0),
-                    self::percentile($total, 95.0),
+                    $totalP95,
                     self::percentile($tcpRoundTrip, 50.0)
                 )
             );
@@ -638,7 +786,54 @@ final class Doctor
             $checks[] = self::check('clock', $status, $message);
         }
 
-        return ['checks' => $checks, 'recommendation' => $recommendation];
+        return ['checks' => $checks, 'latencyMs' => $latencyMs, 'recommendation' => $recommendation];
+    }
+
+    /**
+     * Parses an HTTP Date header (RFC 7231 IMF-fixdate, RFC 2822, RFC 850 or asctime)
+     * into a Unix timestamp without emitting PHP warnings or accepting relative dates.
+     */
+    private static function parseHttpDate(string $value): ?int
+    {
+        $value = trim($value);
+        if ($value === '' || strlen($value) > 64 || preg_match('/[\x00-\x1F\x7F]/', $value) === 1) {
+            return null;
+        }
+
+        $utc = new \DateTimeZone('UTC');
+        $formats = [
+            '!D, d M Y H:i:s \G\M\T',
+            '!D, d M Y H:i:s O',
+            '!D, j M Y H:i:s T',
+            '!D, j M Y H:i:s O',
+            '!l, d-M-y H:i:s \G\M\T',
+        ];
+
+        foreach ($formats as $format) {
+            $parsed = \DateTimeImmutable::createFromFormat($format, $value, $utc);
+            if ($parsed === false) {
+                continue;
+            }
+            $errors = \DateTimeImmutable::getLastErrors();
+            if (is_array($errors) && ($errors['warning_count'] > 0 || $errors['error_count'] > 0)) {
+                continue;
+            }
+
+            return $parsed->getTimestamp();
+        }
+
+        $collapsed = preg_replace('/ +/', ' ', $value);
+        if (is_string($collapsed)) {
+            $parsed = \DateTimeImmutable::createFromFormat('!D M j H:i:s Y', $collapsed, $utc);
+            if ($parsed !== false) {
+                $errors = \DateTimeImmutable::getLastErrors();
+                if (!is_array($errors) || ($errors['warning_count'] === 0 && $errors['error_count'] === 0)) {
+                    return $parsed->getTimestamp();
+                }
+            }
+        }
+
+        return null;
     }
 
     /**

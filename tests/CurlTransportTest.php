@@ -202,6 +202,198 @@ final class CurlTransportTest extends TestCase
         self::assertSame('response body exceeds 1048576 bytes', $response->getError());
     }
 
+    public function testOversizedResponseHeadersAreAborted(): void
+    {
+        $response = (new CurlTransport(false))->request('GET', $this->url('/large-headers'), [], null, 2000, 5000);
+
+        self::assertTrue($response->isTransportError());
+        self::assertSame('response headers exceed 65536 bytes', $response->getError());
+    }
+
+    public function testExcessiveResponseHeaderCountIsAborted(): void
+    {
+        $response = (new CurlTransport(false))->request('GET', $this->url('/many-headers'), [], null, 2000, 5000);
+
+        self::assertTrue($response->isTransportError());
+        self::assertSame('response header count exceeds 256', $response->getError());
+    }
+
+    public function testHeaderParserResetsOn1xxStatusLineAndTracksCumulativeLimits(): void
+    {
+        $headers = [];
+        $bytes = 0;
+        $lines = 0;
+        $error = '';
+
+        $sequence = [
+            "HTTP/1.1 100 Continue\r\n",
+            "X-Interim: leaked\r\n",
+            "Retry-After: 999\r\n",
+            "\r\n",
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "X-Final: ok\r\n",
+            "\r\n",
+        ];
+        foreach ($sequence as $line) {
+            self::assertSame(
+                strlen($line),
+                CurlTransport::consumeHeaderLine($line, $headers, $bytes, $lines, $error)
+            );
+        }
+        self::assertSame('', $error);
+        self::assertSame(['content-type' => 'application/json', 'x-final' => 'ok'], $headers);
+        self::assertSame(count($sequence), $lines);
+        self::assertSame(strlen(implode('', $sequence)), $bytes);
+
+        // Cumulative line cap must NOT reset across repeated 1xx status lines.
+        $headers = [];
+        $bytes = 0;
+        $lines = 0;
+        $error = '';
+        $aborted = false;
+        for ($i = 0; $i < 200; $i++) {
+            $r1 = CurlTransport::consumeHeaderLine("HTTP/1.1 100 Continue\r\n", $headers, $bytes, $lines, $error);
+            $r2 = $r1 === 0 ? 0 : CurlTransport::consumeHeaderLine("\r\n", $headers, $bytes, $lines, $error);
+            if ($r1 === 0 || $r2 === 0) {
+                $aborted = true;
+                break;
+            }
+        }
+        self::assertTrue($aborted);
+        self::assertSame('response header count exceeds 256', $error);
+
+        // Cumulative byte cap must NOT reset across repeated 1xx status lines.
+        $headers = [];
+        $bytes = 0;
+        $lines = 0;
+        $error = '';
+        $aborted = false;
+        $bigLine = 'X-Interim: ' . str_repeat('a', 8192) . "\r\n";
+        for ($i = 0; $i < 20; $i++) {
+            $r1 = CurlTransport::consumeHeaderLine("HTTP/1.1 100 Continue\r\n", $headers, $bytes, $lines, $error);
+            $r2 = $r1 === 0 ? 0 : CurlTransport::consumeHeaderLine($bigLine, $headers, $bytes, $lines, $error);
+            if ($r1 === 0 || $r2 === 0) {
+                $aborted = true;
+                break;
+            }
+        }
+        self::assertTrue($aborted);
+        self::assertSame('response headers exceed 65536 bytes', $error);
+    }
+
+    public function testInterim100ContinueHeadersDoNotLeakIntoFinalResponse(): void
+    {
+        $raw = "HTTP/1.1 100 Continue\r\n"
+            . "X-Interim: leaked\r\n"
+            . "Retry-After: 999\r\n"
+            . "\r\n"
+            . "HTTP/1.1 200 OK\r\n"
+            . "Content-Type: application/json\r\n"
+            . "Content-Length: 11\r\n"
+            . "Connection: close\r\n"
+            . "\r\n"
+            . '{"ok":true}';
+
+        $response = self::requestAgainstRawTcpServer($raw);
+        if ($response === null) {
+            self::markTestSkipped('Raw TCP loopback server could not be started.');
+        }
+
+        self::assertSame(200, $response->getStatusCode(), $response->getError());
+        self::assertNull($response->getHeader('X-Interim'));
+        self::assertNull($response->getHeader('Retry-After'));
+        self::assertSame('application/json', $response->getHeader('Content-Type'));
+        self::assertSame(['ok' => true], $response->getDecodedBody());
+    }
+
+    public function testRepeated1xxHeaderFloodAbortsTransfer(): void
+    {
+        $block = "HTTP/1.1 100 Continue\r\n";
+        for ($i = 0; $i < 30; $i++) {
+            $block .= 'X-Pad-' . $i . ": a\r\n";
+        }
+        $block .= "\r\n";
+
+        // 10 interim responses x 32 lines = 320 lines (> 256) while staying ~4 KiB (< 64 KiB).
+        $raw = str_repeat($block, 10)
+            . "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+        $response = self::requestAgainstRawTcpServer($raw);
+        if ($response === null) {
+            self::markTestSkipped('Raw TCP loopback server could not be started.');
+        }
+
+        self::assertTrue($response->isTransportError());
+        self::assertSame('response header count exceeds 256', $response->getError());
+    }
+
+    private static function requestAgainstRawTcpServer(string $rawResponse): ?Response
+    {
+        if (!function_exists('proc_open') || !function_exists('stream_socket_server')) {
+            return null;
+        }
+
+        $script = <<<'PHP'
+$srv = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+if ($srv === false) {
+    exit(1);
+}
+$name = (string) stream_socket_get_name($srv, false);
+$colon = strrpos($name, ':');
+fwrite(STDOUT, substr($name, (int) $colon + 1) . "\n");
+fflush(STDOUT);
+$payload = (string) stream_get_contents(STDIN);
+$conn = @stream_socket_accept($srv, 5);
+if (is_resource($conn)) {
+    stream_set_timeout($conn, 2);
+    @fread($conn, 4096);
+    $offset = 0;
+    $total = strlen($payload);
+    while ($offset < $total) {
+        $written = @fwrite($conn, substr($payload, $offset));
+        if ($written === false || $written === 0) {
+            break;
+        }
+        $offset += $written;
+    }
+    @fflush($conn);
+    @fclose($conn);
+}
+@fclose($srv);
+PHP;
+
+        $process = @proc_open(
+            [PHP_BINARY, '-r', $script],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes
+        );
+        if (!is_resource($process)) {
+            return null;
+        }
+
+        try {
+            $portLine = fgets($pipes[1]);
+            $port = is_string($portLine) ? (int) trim($portLine) : 0;
+            if ($port <= 0) {
+                return null;
+            }
+            fwrite($pipes[0], $rawResponse);
+            fclose($pipes[0]);
+            unset($pipes[0]);
+
+            return (new CurlTransport(false))->request('GET', 'http://127.0.0.1:' . $port . '/test', [], null, 2000, 5000);
+        } finally {
+            foreach ($pipes as $pipe) {
+                if (is_resource($pipe)) {
+                    fclose($pipe);
+                }
+            }
+            @proc_terminate($process);
+            @proc_close($process);
+        }
+    }
+
     public function testConnectionRefusedIsATransportError(): void
     {
         $port = LoopbackServer::freePort();

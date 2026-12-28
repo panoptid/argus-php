@@ -709,10 +709,10 @@ final class ClientEvaluateTest extends ClientTestCase
         self::assertTrue($this->client()->evaluateOtpSend(['ip' => self::IP])->isBlock());
     }
 
-    public function testUnknownDecisionValuesBecomeAllow(): void
+    public function testMalformedOptionalDecisionFieldsFallBackSafely(): void
     {
         $this->transport->queue(FakeTransport::decision([
-            'decision' => 'quarantine',
+            'decision' => 'allow',
             'decision_id' => 'not-a-uuid',
             'ruleset_version' => 7,
             'shadow' => 'broken',
@@ -727,6 +727,52 @@ final class ClientEvaluateTest extends ClientTestCase
         self::assertNull($decision->getRulesetVersion());
         self::assertSame('allow', $decision->getShadowDecision());
         self::assertSame([], $decision->getReasons());
+    }
+
+    /**
+     * @dataProvider invalidDecisionVerdicts
+     */
+    public function testEmptyOrUnknownDecisionFailsOpenWithoutTrippingBreaker(string $verdict): void
+    {
+        $this->transport->queue(
+            FakeTransport::decision(['decision' => $verdict]),
+            FakeTransport::decision(['decision' => $verdict])
+        );
+        $client = $this->client(['breakerFailureThreshold' => 1]);
+
+        for ($i = 0; $i < 2; $i++) {
+            $decision = $client->evaluateOtpSend(['ip' => self::IP]);
+
+            self::assertTrue($decision->isAllow());
+            self::assertTrue($decision->isFailOpen());
+            self::assertTrue($decision->isDegraded());
+            self::assertSame(Decision::REASON_INVALID_RESPONSE, $decision->getFailOpenReason());
+            self::assertNull($decision->getDecisionId());
+            self::assertNull($decision->getRulesetVersion());
+            self::assertFalse($client->getCircuitBreaker()->isOpen(), 'empty/unknown verdict must not trip the breaker');
+        }
+
+        self::assertSame(2, $this->transport->count());
+        self::assertCount(2, $this->logger->messages('warning'));
+
+        $direct = Decision::fromResponse(['decision' => $verdict]);
+        self::assertTrue($direct->isAllow());
+        self::assertTrue($direct->isFailOpen());
+        self::assertTrue($direct->isDegraded());
+        self::assertSame(Decision::REASON_INVALID_RESPONSE, $direct->getFailOpenReason());
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function invalidDecisionVerdicts(): array
+    {
+        return [
+            'empty string' => [''],
+            'unknown foo' => ['foo'],
+            'unknown quarantine' => ['quarantine'],
+            'uppercase ALLOW' => ['ALLOW'],
+        ];
     }
 
     /**
@@ -1175,7 +1221,9 @@ final class ClientEvaluateTest extends ClientTestCase
 
         self::assertTrue($decision->isAllow());
         self::assertTrue($decision->isFailOpen());
-        self::assertSame(Decision::REASON_EXCEPTION, $decision->getFailOpenReason());
+        self::assertSame(Decision::REASON_INTERNAL_ERROR, $decision->getFailOpenReason());
+        self::assertSame('internal_error', $decision->getFailOpenReason());
+        self::assertSame(Decision::REASON_INTERNAL_ERROR, Decision::REASON_EXCEPTION);
         $errors = $this->logger->messages('error');
         self::assertCount(1, $errors);
         self::assertStringContainsString('Argus /v1/evaluate fail-open: http=0 err=unexpected LogicException at ', $errors[0]);
@@ -1272,6 +1320,22 @@ final class ClientEvaluateTest extends ClientTestCase
         self::assertStringNotContainsString(self::KEY, $dump);
         self::assertStringNotContainsString(self::SECRET, $dump);
         self::assertStringContainsString(Client::VERSION, $dump);
+    }
+
+    public function testRefusesSerialization(): void
+    {
+        $client = $this->client();
+
+        try {
+            serialize($client);
+            self::fail('Expected LogicException');
+        } catch (\LogicException $e) {
+            self::assertStringNotContainsString(self::KEY, $e->getMessage());
+            self::assertStringNotContainsString(self::SECRET, $e->getMessage());
+        }
+
+        $this->expectException(\LogicException::class);
+        unserialize('O:' . strlen(Client::class) . ':"' . Client::class . '":0:{}');
     }
 
     public function testVersionIsSemantic(): void

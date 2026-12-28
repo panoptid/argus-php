@@ -138,4 +138,22 @@ final class EntityHasher
             'secret' => '[REDACTED]',
         ];
     }
+
+    /**
+     * Refuses serialization so the HMAC secret cannot leak into serialized payloads.
+     *
+     * @return array<string, mixed>
+     */
+    public function __serialize(): array
+    {
+        throw new \LogicException(self::class . ' cannot be serialized.');
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    public function __unserialize(array $data): void
+    {
+        throw new \LogicException(self::class . ' cannot be unserialized.');
+    }
 }

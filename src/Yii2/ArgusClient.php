@@ -356,12 +356,14 @@ class ArgusClient extends Component
     /**
      * Public geolocation of an address (GET /lookup/{ip}).
      *
+     * @param array<string, mixed> $options Optional "locale" (string) and "extended" (bool).
+     *
      * @return array<mixed>|null
      */
-    public function lookup(string $ip): ?array
+    public function lookup(string $ip, array $options = []): ?array
     {
         try {
-            return $this->getCoreClient()->lookup($ip);
+            return $this->getCoreClient()->lookup($ip, $options);
         } catch (\Throwable $e) {
             $this->logFailure('Argus /lookup failed', 'lookup', $e);
 
@@ -519,6 +521,24 @@ class ArgusClient extends Component
     }
 
     /**
+     * Refuses serialization so apiKey and hmacSecret cannot leak into serialized payloads.
+     *
+     * @return array<string, mixed>
+     */
+    public function __serialize(): array
+    {
+        throw new \LogicException(static::class . ' cannot be serialized.');
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    public function __unserialize(array $data): void
+    {
+        throw new \LogicException(static::class . ' cannot be unserialized.');
+    }
+
+    /**
      * Builds the core client. Override it to customise the collaborators.
      */
     protected function createCoreClient(Config $config): Client
@@ -570,7 +590,7 @@ class ArgusClient extends Component
         } catch (\Throwable $e) {
             $this->logFailure('Argus /v1/evaluate fail-open', 'evaluate', $e);
 
-            return Decision::failOpen(Decision::REASON_EXCEPTION)->toArray();
+            return Decision::failOpen(Decision::REASON_INTERNAL_ERROR)->toArray();
         }
     }
 
