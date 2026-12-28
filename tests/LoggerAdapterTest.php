@@ -159,6 +159,22 @@ final class LoggerAdapterTest extends TestCase
                 'ids 12345 0812345678 90123',
                 'ids 12345 [REDACTED_NUMBER] 90123',
             ],
+            'adjacent formatted phones' => [
+                '415-555-2671 415-555-2672',
+                '[REDACTED_NUMBER]',
+            ],
+            'formatted phones after status code' => [
+                'http 422 555 123 4567 555 987 6543',
+                'http [REDACTED_NUMBER]',
+            ],
+            'formatted phone after short id' => [
+                '12345 1 415 555 2671',
+                '[REDACTED_NUMBER]',
+            ],
+            'formatted phone after spaced short ids' => [
+                'ids 1 2 3 4 5 415-555-2671',
+                'ids [REDACTED_NUMBER]',
+            ],
             'short numbers stay' => ['http=503 retry in 15 s, 12345678', 'http=503 retry in 15 s, 12345678'],
             'decision id stays' => [
                 'decision 019b1234-5678-7abc-8def-0123456789ab',

@@ -358,7 +358,7 @@ final class ClientNetIntelTest extends ClientTestCase
     public static function lookupNonAnswers(): array
     {
         return [
-            'bad request (private IP or invalid parameter)' => [FakeTransport::problem(400, 'Bad Request'), 1],
+            'bad request (private IP without locale)' => [FakeTransport::problem(400, 'Bad Request'), 0],
             'unknown address' => [FakeTransport::problem(404, 'Not Found'), 0],
             // The public route is limited per client address: it says nothing about the API key.
             'rate limited' => [FakeTransport::problem(429, 'Too Many Requests'), 1],

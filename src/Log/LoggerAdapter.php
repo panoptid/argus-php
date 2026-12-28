@@ -172,7 +172,7 @@ final class LoggerAdapter
             . '(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?(?![0-9A-Za-z-])';
         $passes = [
             '(?<![0-9A-Za-z])(\+?[0-9]{9,15})(?![0-9A-Za-z])',
-            '(?<![0-9A-Za-z])((?:\+?[0-9]{1,5}(?:[ -]?\(\+?[0-9]{1,5}\)[ -]?|[ -])|\(\+?[0-9]{1,5}\)[ -]?)[0-9]{1,10}(?:[ -][0-9]{1,10}){0,4})(?![0-9A-Za-z])',
+            '(?<![0-9A-Za-z])((?:\+?[0-9]{1,5}(?:[ -]?\(\+?[0-9]{1,5}\)[ -]?|[ -])|\(\+?[0-9]{1,5}\)[ -]?)[0-9]{1,10}(?:[ -][0-9]{1,10})*)(?![0-9A-Za-z])',
         ];
         foreach ($passes as $pass) {
             $replaced = preg_replace_callback(
@@ -185,7 +185,7 @@ final class LoggerAdapter
                     $digits = preg_replace('/[^0-9]/', '', $captured);
                     $count = is_string($digits) ? strlen($digits) : 0;
 
-                    return $count >= 9 && $count <= 15 ? '[REDACTED_NUMBER]' : $match[0];
+                    return $count >= 9 ? '[REDACTED_NUMBER]' : $match[0];
                 },
                 $text
             );

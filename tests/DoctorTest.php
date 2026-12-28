@@ -346,6 +346,8 @@ final class DoctorTest extends TestCase
             'control characters' => ["https://argus.example.com/\r\nX: y", 'https://argus.example.com/%0D%0AX: y'],
             'C1 controls and Bidi overrides stripped' => ["https://argus.example.com/\u{009B}31m\u{0085}\u{202E}\u{2066}path", 'https://argus.example.com/path'],
             'raw 0x9B CSI in invalid UTF-8 stripped' => ["https://argus.example.com/\x9B31mpath", 'https://argus.example.com/path'],
+            'raw 0x9B before query still redacts query' => ["https://argus.example.com/\x9B?token=SECRETVALUE", 'https://argus.example.com/?[REDACTED]'],
+            'U+009B before query still redacts query' => ["https://argus.example.com/\u{009B}?token=SECRETVALUE", 'https://argus.example.com/?[REDACTED]'],
             'arg token in path redacted' => ['https://argus.example.com/arg_live_secret1234/v1', 'https://argus.example.com/[REDACTED_KEY]/v1'],
             'arg token preceded by control byte redacted' => ["https://argus.example.com/\x1barg_live_secret1234", 'https://argus.example.com/%1B[REDACTED_KEY]'],
             'long' => ['https://argus.example.com/' . str_repeat('a', 300), 'https://argus.example.com/' . str_repeat('a', 174) . '...'],

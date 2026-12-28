@@ -390,8 +390,9 @@ class Client
             if ($status === 200 && is_array($body)) {
                 return $body;
             }
-            if ($status === 404) {
-                // An unknown address is an answer, not a failure.
+            if ($status === 404 || ($status === 400 && strpos($query, 'locale=') === false)) {
+                // An unknown or private/reserved address is a normal answer, not a failure;
+                // HTTP 400 with an explicit locale logs a warning below so unsupported locales surface.
                 return null;
             }
 

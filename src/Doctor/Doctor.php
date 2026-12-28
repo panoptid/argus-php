@@ -261,14 +261,14 @@ final class Doctor
         // Strip C1 CSI sequences, C1 control characters and Bidi / Format (Cf) overrides
         // (byte-level first so invalid UTF-8 never drops the rest of the URL).
         $url = (string) preg_replace(
-            '/\xC2\x9B[\x30-\x3F]*[\x20-\x2F]*[\x40-\x7E]|\xC2[\x80-\x9F]|\xE2\x80[\x8E\x8F\xAA-\xAE]|\xE2\x81[\xA6-\xA9]|\xD8\x9C/',
+            '/\xC2\x9B[0-9;]+m|\xC2[\x80-\x9F]|\xE2\x80[\x8E\x8F\xAA-\xAE]|\xE2\x81[\xA6-\xA9]|\xD8\x9C/',
             '',
             $url
         );
         if (preg_match('//u', $url) !== 1) {
-            $url = (string) preg_replace('/\x9B[\x30-\x3F]*[\x20-\x2F]*[\x40-\x7E]|[\x80-\x9F]/', '', $url);
+            $url = (string) preg_replace('/\x9B[0-9;]+m|[\x80-\x9F]/', '', $url);
         }
-        $unicodeCleaned = preg_replace('/\p{Cf}/u', '', $url);
+        $unicodeCleaned = preg_replace('/[\p{Cf}\x{80}-\x{9F}]/u', '', $url);
         if (is_string($unicodeCleaned)) {
             $url = $unicodeCleaned;
         }
@@ -301,7 +301,7 @@ final class Doctor
     ): string {
         $escapePatterns = [
             '/\x1B\][^\x07\x1B]*(?:\x07|\x1B\x5C)/',
-            '/(?:\x1B\[|\xC2\x9B)[\x30-\x3F]*[\x20-\x2F]*[\x40-\x7E]/',
+            '/(?:\x1B\[|\xC2\x9B)[0-9;]+m/',
             '/\x1B[\x40-\x5F]/',
         ];
         foreach ($escapePatterns as $pattern) {
@@ -318,9 +318,9 @@ final class Doctor
             $text
         );
         if (preg_match('//u', $text) !== 1) {
-            $text = (string) preg_replace('/\x9B[\x30-\x3F]*[\x20-\x2F]*[\x40-\x7E]|[\x80-\x9F]/', '', $text);
+            $text = (string) preg_replace('/\x9B[0-9;]+m|[\x80-\x9F]/', '', $text);
         }
-        $unicodeCleaned = preg_replace('/\p{Cf}/u', '', $text);
+        $unicodeCleaned = preg_replace('/[\p{Cf}\x{80}-\x{9F}]/u', '', $text);
         if (is_string($unicodeCleaned)) {
             $text = $unicodeCleaned;
         }
@@ -340,7 +340,7 @@ final class Doctor
 
         $secretPatterns = [
             '/\bBearer\s+[^\s"\',;]+/i' => 'Bearer [REDACTED]',
-            '/\barg_[A-Za-z0-9_\-]{6,}/' => '[REDACTED_KEY]',
+            '/arg_[A-Za-z0-9_\-]{6,}/' => '[REDACTED_KEY]',
         ];
         foreach ($secretPatterns as $pattern => $replacement) {
             $replaced = preg_replace($pattern, $replacement, $text);
