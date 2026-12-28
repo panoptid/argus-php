@@ -478,6 +478,24 @@ final class Config
     }
 
     /**
+     * Refuses serialization so credentials cannot leak into sessions, caches or queues.
+     *
+     * @return array<string, mixed>
+     */
+    public function __serialize(): array
+    {
+        throw new \LogicException(self::class . ' cannot be serialized.');
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    public function __unserialize(array $data): void
+    {
+        throw new \LogicException(self::class . ' cannot be unserialized.');
+    }
+
+    /**
      * @throws InvalidConfigException
      */
     private static function normalizeBaseUrl(string $raw): string

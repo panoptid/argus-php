@@ -344,6 +344,12 @@ final class DoctorTest extends TestCase
             'query' => ['https://argus.example.com/?apiKey=secret', 'https://argus.example.com/?[REDACTED]'],
             'fragment' => ['https://argus.example.com/#secret', 'https://argus.example.com/?[REDACTED]'],
             'control characters' => ["https://argus.example.com/\r\nX: y", 'https://argus.example.com/%0D%0AX: y'],
+            'C1 controls and Bidi overrides stripped' => ["https://argus.example.com/\u{009B}31m\u{0085}\u{202E}\u{2066}path", 'https://argus.example.com/path'],
+            'raw 0x9B CSI in invalid UTF-8 stripped' => ["https://argus.example.com/\x9B31mpath", 'https://argus.example.com/path'],
+            'raw 0x9B before query still redacts query' => ["https://argus.example.com/\x9B?token=SECRETVALUE", 'https://argus.example.com/?[REDACTED]'],
+            'U+009B before query still redacts query' => ["https://argus.example.com/\u{009B}?token=SECRETVALUE", 'https://argus.example.com/?[REDACTED]'],
+            'arg token in path redacted' => ['https://argus.example.com/arg_live_secret1234/v1', 'https://argus.example.com/[REDACTED_KEY]/v1'],
+            'arg token preceded by control byte redacted' => ["https://argus.example.com/\x1barg_live_secret1234", 'https://argus.example.com/%1B[REDACTED_KEY]'],
             'long' => ['https://argus.example.com/' . str_repeat('a', 300), 'https://argus.example.com/' . str_repeat('a', 174) . '...'],
         ];
     }
@@ -356,7 +362,100 @@ final class DoctorTest extends TestCase
         self::assertIsString($json);
         $decoded = json_decode($json, true);
         self::assertIsArray($decoded);
-        self::assertSame("ftp://argus.example.com/\u{FFFD}\u{FFFD}", $decoded['baseUrl']);
+        self::assertSame("ftp://argus.example.com/\u{FFFD}\u{FFFD}", $decoded['base_url']);
+    }
+
+    public function testJsonSchemaV2NoNetwork(): void
+    {
+        $report = $this->doctor([self::response(200)])->run(['network' => false]);
+        self::assertNull($report['latencyMs']);
+        self::assertNull($report['recommendation']);
+
+        $json = Doctor::toJson($report);
+        self::assertIsString($json);
+        $decoded = json_decode($json, true);
+        self::assertIsArray($decoded);
+        self::assertSame(
+            ['schema_version', 'sdk', 'version', 'base_url', 'ok', 'checks'],
+            array_keys($decoded)
+        );
+        self::assertSame(2, $decoded['schema_version']);
+        self::assertSame('argus-php', $decoded['sdk']);
+        self::assertSame(Client::VERSION, $decoded['version']);
+        self::assertSame('https://api.panoptid.online', $decoded['base_url']);
+        self::assertTrue($decoded['ok']);
+        self::assertArrayNotHasKey('latency_ms', $decoded);
+        self::assertArrayNotHasKey('recommended_timeouts_ms', $decoded);
+        self::assertNotSame([], $decoded['checks']);
+        foreach ($decoded['checks'] as $item) {
+            self::assertSame(['id', 'status', 'message'], array_keys($item));
+            self::assertContains($item['status'], [Doctor::OK, Doctor::INFO, Doctor::WARN, Doctor::FAIL]);
+        }
+    }
+
+    public function testJsonSchemaV2WithMockedNetwork(): void
+    {
+        $report = $this->doctor([self::response(200)])->run([
+            'baseUrl' => 'https://api.panoptid.online/',
+            'apiKey' => self::KEY,
+            'hmacSecret' => self::SECRET,
+            'samples' => 3,
+        ]);
+        self::assertSame(['cold_connect_p95' => 120, 'cold_total_p95' => 171], $report['latencyMs']);
+
+        $json = Doctor::toJson($report);
+        self::assertIsString($json);
+        $decoded = json_decode($json, true);
+        self::assertIsArray($decoded);
+        self::assertSame(
+            ['schema_version', 'sdk', 'version', 'base_url', 'ok', 'checks', 'latency_ms', 'recommended_timeouts_ms'],
+            array_keys($decoded)
+        );
+        self::assertSame(2, $decoded['schema_version']);
+        self::assertSame('argus-php', $decoded['sdk']);
+        self::assertSame(Client::VERSION, $decoded['version']);
+        self::assertSame('https://api.panoptid.online', $decoded['base_url']);
+        self::assertTrue($decoded['ok']);
+        self::assertSame(['cold_connect_p95' => 120, 'cold_total_p95' => 171], $decoded['latency_ms']);
+        self::assertSame(
+            ['connect_timeout' => 300, 'eval_timeout' => 500, 'events_timeout' => 1000],
+            $decoded['recommended_timeouts_ms']
+        );
+    }
+
+    public function testProbeSanitizesTransportErrorsAndParsesHttpDatesSafely(): void
+    {
+        $dirtyError = "curl error 56: proxy \x1b[31mrejected\x1b[0m \u{009B}32m\x9B33m\u{202E}Bearer arg_live_supersecret123 " . self::KEY . "\r\nforged";
+        $report = $this->doctor([Response::transportError($dirtyError)])->run([
+            'apiKey' => self::KEY,
+            'samples' => 3,
+        ]);
+
+        self::assertFalse($report['ok']);
+        self::assertNull($report['latencyMs']);
+        $reachability = self::check($report, 'reachability')['message'];
+        $combined = $reachability . Doctor::render($report) . (string) Doctor::toJson($report);
+        self::assertStringNotContainsString("\x1b", $combined);
+        self::assertStringNotContainsString("\u{009B}", $combined);
+        self::assertStringNotContainsString("\x9B", $combined);
+        self::assertStringNotContainsString("\u{202E}", $combined);
+        self::assertStringNotContainsString('arg_live_supersecret123', $combined);
+        self::assertStringNotContainsString(self::KEY, $combined);
+        self::assertStringNotContainsString("\r", $reachability);
+        self::assertStringNotContainsString("\n", $reachability);
+
+        // Relative, malformed or two-digit-year IMF-fixdate Date headers must not trigger PHP warnings
+        // or be treated as valid server clocks.
+        foreach (['not-a-date', 'yesterday', '+1 hour', 'Fri, 15 Jan 27 08:00:00 GMT', "Fri, 15 Jan 2027 08:00:00 GMT\r\nX: 1"] as $badDate) {
+            $badDateResponse = new Response(200, ['Date' => $badDate], '{"ip":"8.8.8.8"}', '', ['total_ms' => 50.0, 'connect_ms' => 10.0]);
+            $badReport = $this->doctor([$badDateResponse])->run(['apiKey' => self::KEY, 'samples' => 3]);
+            self::assertSame(Doctor::WARN, self::check($badReport, 'clock')['status'], 'invalid date: ' . $badDate);
+        }
+
+        // RFC 2822 numeric offset Date header is accepted cleanly.
+        $rfc2822 = new Response(200, ['Date' => gmdate('D, d M Y H:i:s +0000', self::NOW)], '{"ip":"8.8.8.8"}', '', ['total_ms' => 50.0, 'connect_ms' => 10.0]);
+        $okReport = $this->doctor([$rfc2822])->run(['apiKey' => self::KEY, 'samples' => 3]);
+        self::assertSame(Doctor::OK, self::check($okReport, 'clock')['status']);
     }
 
     /**
@@ -483,19 +582,44 @@ final class DoctorTest extends TestCase
         self::assertSame(0, $code, $output);
         $report = json_decode($output, true);
         self::assertIsArray($report);
+        self::assertSame(2, $report['schema_version']);
+        self::assertSame('argus-php', $report['sdk']);
+        self::assertSame(Client::VERSION, $report['version']);
+        self::assertSame('https://api.panoptid.online', $report['base_url']);
         self::assertTrue($report['ok']);
+        self::assertArrayNotHasKey('latency_ms', $report);
+        self::assertArrayNotHasKey('recommended_timeouts_ms', $report);
         self::assertSame(Doctor::WARN, self::check($report, 'hmac-secret')['status']);
 
         [$code, $output] = self::runCommand(['--no-network', '--base-url=http://argus.example.com']);
         self::assertSame(1, $code, $output);
         self::assertStringContainsString('[FAIL] config', $output);
 
+        [$code, $output] = self::runCommand(['--version']);
+        self::assertSame(0, $code, $output);
+        self::assertSame('argus-doctor ' . Client::VERSION . "\n", $output);
+
         [$code, $output] = self::runCommand(['--help']);
         self::assertSame(0, $code);
         self::assertStringContainsString('Usage: argus-doctor [options]', $output);
 
-        [$code] = self::runCommand(['--api-key=secret']);
+        [$code, $output] = self::runCommand(['--api-key=arg_secret_12345678']);
         self::assertSame(2, $code, 'secrets are accepted from the environment only');
+        self::assertStringContainsString('Unknown or invalid option: --api-key', $output);
+        self::assertStringNotContainsString('arg_secret_12345678', $output);
+
+        [$code, $output] = self::runCommand(["--bad\x1b[31m\u{202E}=arg_secret_12345678"]);
+        self::assertSame(2, $code);
+        self::assertStringNotContainsString("\x1b", $output);
+        self::assertStringNotContainsString("\u{202E}", $output);
+        self::assertStringNotContainsString('arg_secret_12345678', $output);
+
+        foreach (['-kSecretValue', '--api-key:SecretValue', 'BareSecretValue'] as $secretArg) {
+            [$code, $output] = self::runCommand([$secretArg]);
+            self::assertSame(2, $code);
+            self::assertStringContainsString('Unknown or invalid option: argument #1', $output);
+            self::assertStringNotContainsString('SecretValue', $output);
+        }
     }
 
     public function testCommandLineAgainstALoopbackServer(): void

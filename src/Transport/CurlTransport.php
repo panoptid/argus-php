@@ -34,6 +34,8 @@ use Panoptid\Argus\Client;
 final class CurlTransport implements TransportInterface
 {
     private const MAX_RESPONSE_BYTES = 1048576;
+    public const MAX_RESPONSE_HEADER_BYTES = 65536;
+    public const MAX_RESPONSE_HEADERS = 256;
 
     private bool $persistent;
 
@@ -139,6 +141,60 @@ final class CurlTransport implements TransportInterface
     }
 
     /**
+     * Processes one response header line, clearing previously collected headers on
+     * each HTTP/ status line (e.g. 100 Continue) and aborting (returning 0) when
+     * cumulative header bytes or line count exceed the configured limits.
+     *
+     * @param array<string, string> $responseHeaders
+     *
+     * @internal
+     */
+    public static function consumeHeaderLine(
+        string $line,
+        array &$responseHeaders,
+        int &$headerBytes,
+        int &$headerLines,
+        string &$headerError,
+        int $maxBytes = self::MAX_RESPONSE_HEADER_BYTES,
+        int $maxLines = self::MAX_RESPONSE_HEADERS
+    ): int {
+        $length = strlen($line);
+        $headerBytes += $length;
+        $headerLines++;
+
+        if ($headerBytes > $maxBytes) {
+            $headerError = 'response headers exceed ' . $maxBytes . ' bytes';
+
+            return 0;
+        }
+        if ($headerLines > $maxLines) {
+            $headerError = 'response header count exceeds ' . $maxLines;
+
+            return 0;
+        }
+
+        if (stripos($line, 'HTTP/') === 0) {
+            $responseHeaders = [];
+
+            return $length;
+        }
+
+        $colon = strpos($line, ':');
+        if ($colon !== false && $colon > 0) {
+            $name = strtr(
+                trim(substr($line, 0, $colon)),
+                'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+                'abcdefghijklmnopqrstuvwxyz'
+            );
+            if ($name !== '') {
+                $responseHeaders[$name] = trim(substr($line, $colon + 1));
+            }
+        }
+
+        return $length;
+    }
+
+    /**
      * @param array<string, string> $headers
      */
     private function send(
@@ -177,6 +233,9 @@ final class CurlTransport implements TransportInterface
         $headerLines[] = 'Expect:';
 
         $responseHeaders = [];
+        $headerBytes = 0;
+        $headerLinesCount = 0;
+        $headerError = '';
         $responseBody = '';
         $tooLarge = false;
         $limit = self::MAX_RESPONSE_BYTES;
@@ -194,19 +253,19 @@ final class CurlTransport implements TransportInterface
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_TCP_NODELAY => true,
             CURLOPT_USERAGENT => $this->userAgent,
-            CURLOPT_HEADERFUNCTION => static function ($curl, $line) use (&$responseHeaders): int {
-                $line = (string) $line;
-                $colon = strpos($line, ':');
-                if ($colon !== false && $colon > 0) {
-                    $name = strtr(
-                        trim(substr($line, 0, $colon)),
-                        'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
-                        'abcdefghijklmnopqrstuvwxyz'
-                    );
-                    $responseHeaders[$name] = trim(substr($line, $colon + 1));
-                }
-
-                return strlen($line);
+            CURLOPT_HEADERFUNCTION => static function ($curl, $line) use (
+                &$responseHeaders,
+                &$headerBytes,
+                &$headerLinesCount,
+                &$headerError
+            ): int {
+                return self::consumeHeaderLine(
+                    (string) $line,
+                    $responseHeaders,
+                    $headerBytes,
+                    $headerLinesCount,
+                    $headerError
+                );
             },
             CURLOPT_WRITEFUNCTION => static function ($curl, $chunk) use (&$responseBody, &$tooLarge, $limit): int {
                 $chunk = (string) $chunk;
@@ -272,6 +331,9 @@ final class CurlTransport implements TransportInterface
         }
 
         if ($ok === false || $errno !== 0) {
+            if ($headerError !== '') {
+                return Response::transportError($headerError, $timings);
+            }
             if ($tooLarge) {
                 return Response::transportError('response body exceeds ' . $limit . ' bytes', $timings);
             }

@@ -292,10 +292,51 @@ final class ClientNetIntelTest extends ClientTestCase
         self::assertStringNotContainsString(self::KEY, (string) json_encode($request));
     }
 
+    public function testLookupSupportsLocaleAndExtendedOptions(): void
+    {
+        $body = ['ip' => self::IP, 'country' => ['iso_code' => 'ID']];
+        $this->transport->always(self::json($body));
+        $client = $this->client();
+
+        self::assertSame($body, $client->lookup(self::IP, ['locale' => 'ru', 'extended' => true]));
+        self::assertSame('https://api.panoptid.online/lookup/' . self::IP . '?extended=1&locale=ru', $this->transport->last()['url']);
+        self::assertSame(['Accept' => 'application/json'], $this->transport->last()['headers']);
+
+        $client->lookup(self::IP, ['locale' => ' pt-BR ']);
+        self::assertSame('https://api.panoptid.online/lookup/' . self::IP . '?locale=pt-BR', $this->transport->last()['url']);
+
+        $client->lookup(self::IP, ['extended' => true]);
+        self::assertSame('https://api.panoptid.online/lookup/' . self::IP . '?extended=1', $this->transport->last()['url']);
+
+        $client->lookup('2001:db8::1', ['locale' => 'ru', 'extended' => true]);
+        self::assertSame('https://api.panoptid.online/lookup/2001:db8::1?extended=1&locale=ru', $this->transport->last()['url']);
+
+        // Malformed or injection-attempt locales are omitted fail-open.
+        foreach (['', '   ', 'ru&evil=1', "ru\r\nX-Injected: 1", '../../v1/evaluate', 123] as $badLocale) {
+            $client->lookup(self::IP, ['locale' => $badLocale, 'extended' => false]);
+            self::assertSame('https://api.panoptid.online/lookup/' . self::IP, $this->transport->last()['url']);
+        }
+    }
+
+    public function testLookupLogsWarningOnHttp400UnsupportedLocale(): void
+    {
+        $this->transport->queue(FakeTransport::problem(400, 'Invalid Parameter'));
+        $client = $this->client(['breakerFailureThreshold' => 1]);
+
+        self::assertNull($client->lookup(self::IP, ['locale' => 'id']));
+        self::assertSame('https://api.panoptid.online/lookup/' . self::IP . '?locale=id', $this->transport->last()['url']);
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen());
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_NETINTEL)->isOpen());
+        self::assertCount(1, $this->logger->records);
+        self::assertSame('warning', $this->logger->records[0]['level']);
+        self::assertSame('Argus /lookup failed: http=400 err=Invalid Parameter', $this->logger->records[0]['message']);
+        self::assertSame(['operation' => 'lookup', 'http_status' => 400], $this->logger->records[0]['context']);
+    }
+
     /**
      * @dataProvider lookupNonAnswers
      */
-    public function testLookupTreatsPrivateAndUnknownAddressesAsNoData(Response $response, int $expectedLogRecords): void
+    public function testLookupTreatsNonSuccessResponsesAsNoDataWithoutTouchingBreaker(Response $response, int $expectedLogRecords): void
     {
         $this->transport->queue($response);
         $client = $this->client(['breakerFailureThreshold' => 1]);
@@ -317,7 +358,7 @@ final class ClientNetIntelTest extends ClientTestCase
     public static function lookupNonAnswers(): array
     {
         return [
-            'private address' => [FakeTransport::problem(400, 'Bad Request'), 0],
+            'bad request (private IP without locale)' => [FakeTransport::problem(400, 'Bad Request'), 0],
             'unknown address' => [FakeTransport::problem(404, 'Not Found'), 0],
             // The public route is limited per client address: it says nothing about the API key.
             'rate limited' => [FakeTransport::problem(429, 'Too Many Requests'), 1],

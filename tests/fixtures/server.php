@@ -82,6 +82,29 @@ if ($path === '/large') {
     return true;
 }
 
+if ($path === '/large-headers') {
+    http_response_code(200);
+    header('Content-Type: application/json');
+    $pad = str_repeat('a', 4096);
+    for ($i = 0; $i < 20; $i++) {
+        header('X-Big-' . $i . ': ' . $pad, false);
+    }
+    echo '{"ok":true}';
+
+    return true;
+}
+
+if ($path === '/many-headers') {
+    http_response_code(200);
+    header('Content-Type: application/json');
+    for ($i = 0; $i < 270; $i++) {
+        header('X-Pad-' . $i . ': value', false);
+    }
+    echo '{"ok":true}';
+
+    return true;
+}
+
 if (strncmp($path, '/v1/netintel/', 13) === 0) {
     if (!$authorized) {
         $json(401, ['title' => 'Unauthorized', 'status' => 401]);

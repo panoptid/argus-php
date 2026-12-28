@@ -142,10 +142,59 @@ final class LoggerAdapterTest extends TestCase
             'unknown api key by shape' => ['key=arg_test_zzzzzzzz99', 'key=[REDACTED_KEY]'],
             'E.164 number' => ['phone +6281200000123 rejected', 'phone [REDACTED_NUMBER] rejected'],
             'national number' => ['phone 08120000123', 'phone [REDACTED_NUMBER]'],
+            'formatted US phone' => ['phone +1 (415) 555-2671 rejected', 'phone [REDACTED_NUMBER] rejected'],
+            'formatted hyphenated phone' => ['call 8-999-123-45-67 now', 'call [REDACTED_NUMBER] now'],
+            'formatted international phone' => ['tel=+7 (999) 123-45-67;', 'tel=[REDACTED_NUMBER];'],
+            'hyphen-preceded digit run' => ['ref-1234567890', 'ref-[REDACTED_NUMBER]'],
+            'leading hyphen digit run' => ['-1234567890', '-[REDACTED_NUMBER]'],
+            'plain phones after status code' => [
+                'http 422 5551234567 5559876543',
+                'http 422 [REDACTED_NUMBER] [REDACTED_NUMBER]',
+            ],
+            'plain phone after ISO date' => [
+                '2026-12-28 0812345678',
+                '2026-12-28 [REDACTED_NUMBER]',
+            ],
+            'plain phone between short numbers' => [
+                'ids 12345 0812345678 90123',
+                'ids 12345 [REDACTED_NUMBER] 90123',
+            ],
+            'adjacent formatted phones' => [
+                '415-555-2671 415-555-2672',
+                '[REDACTED_NUMBER]',
+            ],
+            'formatted phones after status code' => [
+                'http 422 555 123 4567 555 987 6543',
+                'http [REDACTED_NUMBER]',
+            ],
+            'formatted phone after short id' => [
+                '12345 1 415 555 2671',
+                '[REDACTED_NUMBER]',
+            ],
+            'formatted phone after spaced short ids' => [
+                'ids 1 2 3 4 5 415-555-2671',
+                'ids [REDACTED_NUMBER]',
+            ],
             'short numbers stay' => ['http=503 retry in 15 s, 12345678', 'http=503 retry in 15 s, 12345678'],
             'decision id stays' => [
                 'decision 019b1234-5678-7abc-8def-0123456789ab',
                 'decision 019b1234-5678-7abc-8def-0123456789ab',
+            ],
+            'decision id with all-digit tail stays' => [
+                'decision 019b1234-5678-7abc-8def-012345678901',
+                'decision 019b1234-5678-7abc-8def-012345678901',
+            ],
+            'prefixed decision id with all-digit tail stays' => [
+                'req_019b1234-5678-7abc-8def-012345678901',
+                'req_019b1234-5678-7abc-8def-012345678901',
+            ],
+            'ISO date followed by short number stays' => [
+                '2026-12-28 10 items',
+                '2026-12-28 10 items',
+            ],
+            'ISO timestamp stays' => [
+                'occurred_at 2026-12-28 08:46:23 ok',
+                'occurred_at 2026-12-28 08:46:23 ok',
             ],
             'entity hash stays' => ['v1:' . str_repeat('1', 64), 'v1:' . str_repeat('1', 64)],
             'line breaks cannot forge a record' => ["one\r\ntwo\x00three", 'one  two?three'],
@@ -190,6 +239,59 @@ final class LoggerAdapterTest extends TestCase
         self::assertSame('abc v1 allow', $adapter->redact('abc v1 allow'));
     }
 
+    public function testOverlappingSecretsAreSortedLongestFirst(): void
+    {
+        $adapter = new LoggerAdapter(null, ['secret-prefix', 'secret-prefix-extended-suffix']);
+
+        $redacted = $adapter->redact('a=secret-prefix-extended-suffix b=secret-prefix');
+        self::assertSame('a=[REDACTED] b=[REDACTED]', $redacted);
+        self::assertStringNotContainsString('extended-suffix', $redacted);
+
+        $extended = (new LoggerAdapter(null, ['arg_short123']))->withSecrets(['arg_short123_much_longer_tail']);
+        $redacted2 = $extended->redact('token=arg_short123_much_longer_tail');
+        self::assertSame('token=[REDACTED]', $redacted2);
+        self::assertStringNotContainsString('much_longer_tail', $redacted2);
+    }
+
+    public function testLargeIntegerAndFloatContextValuesAreRedactedWhileSmallNumbersStay(): void
+    {
+        $logger = new RecordingLogger();
+        $adapter = new LoggerAdapter($logger);
+
+        $adapter->warning('event', [
+            'http_status' => 200,
+            'retry_after' => 30,
+            'timeout_ms' => 500,
+            'events_timeout_ms' => 1000,
+            'count' => 3,
+            'max_unredacted' => 9999999,
+            'latency_ms' => 12.5,
+            'eight_digit_int' => 10000000,
+            'phone_int' => 79991234567,
+            'negative_eight_digit' => -12345678,
+            'phone_float' => 6281200000123.0,
+            'nested' => [
+                'http_status' => 503,
+                'msisdn' => 6281200000123,
+            ],
+        ]);
+
+        $context = $logger->records[0]['context'];
+        self::assertSame(200, $context['http_status']);
+        self::assertSame(30, $context['retry_after']);
+        self::assertSame(500, $context['timeout_ms']);
+        self::assertSame(1000, $context['events_timeout_ms']);
+        self::assertSame(3, $context['count']);
+        self::assertSame(9999999, $context['max_unredacted']);
+        self::assertSame(12.5, $context['latency_ms']);
+        self::assertSame('[REDACTED_NUMBER]', $context['eight_digit_int']);
+        self::assertSame('[REDACTED_NUMBER]', $context['phone_int']);
+        self::assertSame('[REDACTED_NUMBER]', $context['negative_eight_digit']);
+        self::assertSame('[REDACTED_NUMBER]', $context['phone_float']);
+        self::assertSame(503, $context['nested']['http_status']);
+        self::assertSame('[REDACTED_NUMBER]', $context['nested']['msisdn']);
+    }
+
     public function testDebugOutputHidesTheSecrets(): void
     {
         $adapter = new LoggerAdapter(new RecordingLogger(), ['hmac-secret-0123456789']);
@@ -200,5 +302,20 @@ final class LoggerAdapterTest extends TestCase
 
         self::assertStringNotContainsString('hmac-secret-0123456789', $dump);
         self::assertStringContainsString('1 masked value(s)', $dump);
+    }
+
+    public function testRefusesSerialization(): void
+    {
+        $adapter = new LoggerAdapter(new RecordingLogger(), ['hmac-secret-0123456789']);
+
+        try {
+            serialize($adapter);
+            self::fail('Expected LogicException');
+        } catch (\LogicException $e) {
+            self::assertStringNotContainsString('hmac-secret-0123456789', $e->getMessage());
+        }
+
+        $this->expectException(\LogicException::class);
+        unserialize('O:' . strlen(LoggerAdapter::class) . ':"' . LoggerAdapter::class . '":0:{}');
     }
 }

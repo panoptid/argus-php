@@ -978,6 +978,7 @@ final class ArgusClientTest extends TestCase
         $this->transport->queue(
             new Response(200, [], (string) json_encode($body)),
             new Response(200, [], '{"ip":"203.0.113.7","country":{"iso_code":"ID"}}'),
+            new Response(200, [], '{"ip":"203.0.113.7","country":{"iso_code":"ID"}}'),
             FakeTransport::problem(404, 'Not Found')
         );
         $argus = $this->argus();
@@ -987,6 +988,11 @@ final class ArgusClientTest extends TestCase
 
         self::assertSame(['ip' => '203.0.113.7', 'country' => ['iso_code' => 'ID']], $argus->lookup('203.0.113.7'));
         self::assertArrayNotHasKey('Authorization', $this->transport->last()['headers']);
+        self::assertSame(
+            ['ip' => '203.0.113.7', 'country' => ['iso_code' => 'ID']],
+            $argus->lookup('203.0.113.7', ['locale' => 'ru', 'extended' => true])
+        );
+        self::assertSame('https://api.panoptid.online/lookup/203.0.113.7?extended=1&locale=ru', $this->transport->last()['url']);
         self::assertNull($argus->lookup('203.0.113.8'));
         self::assertNull($argus->netIntel('not an address'));
     }
@@ -1005,6 +1011,23 @@ final class ArgusClientTest extends TestCase
             self::assertStringNotContainsString(self::SECRET, $dump);
             self::assertStringContainsString('[REDACTED]', $dump);
         }
+    }
+
+    public function testRefusesSerialization(): void
+    {
+        $argus = $this->argus();
+        $argus->getCoreClient();
+
+        try {
+            serialize($argus);
+            self::fail('Expected LogicException');
+        } catch (\LogicException $e) {
+            self::assertStringNotContainsString(self::KEY, $e->getMessage());
+            self::assertStringNotContainsString(self::SECRET, $e->getMessage());
+        }
+
+        $this->expectException(\LogicException::class);
+        unserialize('O:' . strlen(ArgusClient::class) . ':"' . ArgusClient::class . '":0:{}');
     }
 
     public function testCacheStateStoreDirectly(): void

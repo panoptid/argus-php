@@ -89,6 +89,7 @@ class Client
     private const MAX_TOKEN_BYTES = 128;
     private const MAX_DEFERRED_EVENTS = 100;
     private const CHANNEL_PATTERN = '/\A[a-z][a-z0-9_-]{1,31}\z/';
+    private const LOCALE_PATTERN = '/\A[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8}){0,3}\z/';
     private const JA4_PATTERN = '/\A[tq][0-9a-z]{9}_[0-9a-f]{12}_[0-9a-f]{12}\z/';
     private const RFC3339_PATTERN =
         '/\A[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?([Zz]|[+-][0-9]{2}:[0-9]{2})\z/';
@@ -225,7 +226,7 @@ class Client
         } catch (\Throwable $e) {
             $this->logThrowable('evaluate', 'Argus /v1/evaluate fail-open', $e);
 
-            return Decision::failOpen(Decision::REASON_EXCEPTION);
+            return Decision::failOpen(Decision::REASON_INTERNAL_ERROR);
         }
     }
 
@@ -286,7 +287,7 @@ class Client
         } catch (\Throwable $e) {
             $this->logThrowable('events', 'Argus /v1/events failed', $e);
 
-            return EventOutcomeResult::failed(0, EventOutcomeResult::REASON_EXCEPTION);
+            return EventOutcomeResult::failed(0, EventOutcomeResult::REASON_INTERNAL_ERROR);
         }
     }
 
@@ -346,11 +347,18 @@ class Client
      * the other PanoptID SDKs: an open breaker does not skip it, and its failures (it has
      * its own per-address rate limit) never open the breaker of the antifraud calls.
      *
+     * @param array<string, mixed> $options Optional query parameters:
+     *                                      - locale (string): preferred response language; the Argus server
+     *                                        supports "en", "de", "es", "fr", "ja", "pt-BR", "ru", and "zh-CN"
+     *                                        (case-sensitive). Unsupported values trigger HTTP 400 (logged at
+     *                                        warning level) and return null.
+     *                                      - extended (bool): request extended geolocation fields (extended=1)
+     *
      * @return array<mixed>|null The decoded response ("ip", "country", "city", "location",
      *                           "network", ...), or null when the address is invalid,
      *                           private, unknown, or Argus gave no usable answer.
      */
-    public function lookup(string $ip): ?array
+    public function lookup(string $ip, array $options = []): ?array
     {
         try {
             if (!$this->config->isEnabled()) {
@@ -363,9 +371,15 @@ class Client
                 return null;
             }
 
+            $path = '/lookup/' . $ip;
+            $query = self::buildLookupQuery($options);
+            if ($query !== '') {
+                $path .= '?' . $query;
+            }
+
             $response = $this->send(
                 'GET',
-                '/lookup/' . $ip,
+                $path,
                 ['Accept' => 'application/json'],
                 null,
                 $this->config->getNetIntelTimeoutMs()
@@ -376,8 +390,9 @@ class Client
             if ($status === 200 && is_array($body)) {
                 return $body;
             }
-            if ($status === 400 || $status === 404) {
-                // A private or unknown address is an answer, not a failure.
+            if ($status === 404 || ($status === 400 && strpos($query, 'locale=') === false)) {
+                // An unknown or private/reserved address is a normal answer, not a failure;
+                // HTTP 400 with an explicit locale logs a warning below so unsupported locales surface.
                 return null;
             }
 
@@ -537,6 +552,24 @@ class Client
         ];
     }
 
+    /**
+     * Refuses serialization so credentials and transport state cannot leak.
+     *
+     * @return array<string, mixed>
+     */
+    public function __serialize(): array
+    {
+        throw new \LogicException(static::class . ' cannot be serialized.');
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    public function __unserialize(array $data): void
+    {
+        throw new \LogicException(static::class . ' cannot be unserialized.');
+    }
+
     private function createBreaker(StateStoreInterface $stateStore, Config $config, string $route): CircuitBreaker
     {
         return new CircuitBreaker(
@@ -594,7 +627,7 @@ class Client
                 ['operation' => 'evaluate', 'event_type' => $eventType]
             );
 
-            return Decision::failOpen(Decision::REASON_EXCEPTION);
+            return Decision::failOpen(Decision::REASON_INTERNAL_ERROR);
         }
 
         $headers = $this->authHeaders();
@@ -609,8 +642,17 @@ class Client
 
         if ($response->getStatusCode() === 200) {
             $body = $response->getDecodedBody();
-            if (is_array($body) && is_string($body['decision'] ?? null)) {
+            $verdict = is_array($body) ? ($body['decision'] ?? null) : null;
+            if (is_array($body) && is_string($verdict)) {
                 $breaker->recordSuccess();
+                if (!Decision::isValidAction($verdict)) {
+                    $this->logger->warning(
+                        sprintf('Argus /v1/evaluate fail-open: type=%s http=200 err=unknown decision verdict', $eventType),
+                        ['operation' => 'evaluate', 'event_type' => $eventType, 'http_status' => 200]
+                    );
+
+                    return Decision::failOpen(Decision::REASON_INVALID_RESPONSE);
+                }
 
                 return Decision::fromResponse($body);
             }
@@ -829,7 +871,7 @@ class Client
 
         $json = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         if (!is_string($json)) {
-            return EventOutcomeResult::failed(0, EventOutcomeResult::REASON_EXCEPTION);
+            return EventOutcomeResult::failed(0, EventOutcomeResult::REASON_INTERNAL_ERROR);
         }
 
         $headers = $this->authHeaders();
@@ -837,10 +879,24 @@ class Client
         $response = $this->send('POST', '/v1/events', $headers, $json, $this->config->getEventsTimeoutMs());
 
         if ($response->getStatusCode() === 202) {
-            $breaker->recordSuccess();
             $body = $response->getDecodedBody();
+            $accepted = is_array($body) ? ($body['accepted'] ?? null) : null;
+            if (is_array($body) && is_bool($accepted)) {
+                $breaker->recordSuccess();
+                $deduplicated = ($body['deduplicated'] ?? false) === true;
 
-            return EventOutcomeResult::accepted(is_array($body) && ($body['deduplicated'] ?? false) === true);
+                return $accepted
+                    ? EventOutcomeResult::accepted($deduplicated)
+                    : EventOutcomeResult::fromResponse(false, $deduplicated);
+            }
+
+            $breaker->recordFailure();
+            $this->logger->warning(
+                sprintf('Argus /v1/events failed: type=%s http=202 err=response is not an outcome acknowledgement', $eventType),
+                ['operation' => 'events', 'event_type' => $eventType, 'http_status' => 202]
+            );
+
+            return EventOutcomeResult::failed(202, EventOutcomeResult::REASON_INVALID_RESPONSE);
         }
 
         $reason = $this->handleFailure(
@@ -1016,8 +1072,10 @@ class Client
     /**
      * @param array<string, mixed> $params
      */
-    private function resolveIp(array $params): ?string
-    {
+    private function resolveIp(
+        #[\SensitiveParameter]
+        array $params
+    ): ?string {
         $ip = self::scalarString($params['ip'] ?? null);
         $ip = $ip !== null ? trim($ip) : '';
 
@@ -1158,10 +1216,34 @@ class Client
     }
 
     /**
+     * Builds the optional query string for GET /lookup/{ip}.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function buildLookupQuery(array $options): string
+    {
+        $parts = [];
+        if (($options['extended'] ?? false) === true) {
+            $parts[] = 'extended=1';
+        }
+        $locale = $options['locale'] ?? null;
+        if (is_string($locale)) {
+            $locale = trim($locale);
+            if (preg_match(self::LOCALE_PATTERN, $locale) === 1) {
+                $parts[] = 'locale=' . $locale;
+            }
+        }
+
+        return implode('&', $parts);
+    }
+
+    /**
      * @param mixed $value
      */
-    private static function scalarString($value): ?string
-    {
+    private static function scalarString(
+        #[\SensitiveParameter]
+        $value
+    ): ?string {
         if (is_string($value)) {
             return $value;
         }

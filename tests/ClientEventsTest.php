@@ -92,6 +92,71 @@ final class ClientEventsTest extends ClientTestCase
         );
     }
 
+    public function testHttp202AcceptedFalseIsReturnedHonestly(): void
+    {
+        $this->transport->queue(
+            new Response(202, ['Content-Type' => 'application/json'], '{"accepted":false,"deduplicated":false}'),
+            new Response(202, ['Content-Type' => 'application/json'], '{"accepted":false,"deduplicated":true}')
+        );
+        $client = $this->client(['breakerFailureThreshold' => 1]);
+
+        $first = $client->recordOtpVerify(self::ID);
+        self::assertFalse($first->isAccepted());
+        self::assertFalse($first->isSuccess());
+        self::assertFalse($first->isDeduplicated());
+        self::assertFalse($first->isDeferred());
+        self::assertSame(202, $first->getStatusCode());
+        self::assertNull($first->getReason());
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVENTS)->isOpen());
+
+        $second = $client->recordOtpVerify(self::ID);
+        self::assertFalse($second->isAccepted());
+        self::assertTrue($second->isDeduplicated());
+        self::assertSame(202, $second->getStatusCode());
+        self::assertNull($second->getReason());
+        self::assertSame([], $this->logger->records);
+    }
+
+    /**
+     * @dataProvider invalidHttp202Bodies
+     */
+    public function testHttp202WithInvalidJsonOrMissingAcceptedFlagFailsCleanly(string $body): void
+    {
+        $this->transport->queue(new Response(202, ['Content-Type' => 'text/html'], $body));
+        $client = $this->client(['breakerFailureThreshold' => 1]);
+
+        $result = $client->recordOtpVerify(self::ID);
+
+        self::assertFalse($result->isAccepted());
+        self::assertFalse($result->isSuccess());
+        self::assertSame(202, $result->getStatusCode());
+        self::assertSame(EventOutcomeResult::REASON_INVALID_RESPONSE, $result->getReason());
+        self::assertTrue($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVENTS)->isOpen());
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen());
+        self::assertNotSame([], $this->logger->messages('warning'));
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function invalidHttp202Bodies(): array
+    {
+        return [
+            'HTML proxy 202' => ['<html><body>202 Accepted</body></html>'],
+            'plain text' => ['OK'],
+            'empty body' => [''],
+            'JSON scalar' => ['true'],
+            'missing accepted field' => ['{"deduplicated":false}'],
+            'non-boolean accepted field' => ['{"accepted":"yes"}'],
+        ];
+    }
+
+    public function testInternalErrorReasonConstantAndDeprecatedAlias(): void
+    {
+        self::assertSame('internal_error', EventOutcomeResult::REASON_INTERNAL_ERROR);
+        self::assertSame(EventOutcomeResult::REASON_INTERNAL_ERROR, EventOutcomeResult::REASON_EXCEPTION);
+    }
+
     /**
      * @dataProvider unusableDecisionIds
      */

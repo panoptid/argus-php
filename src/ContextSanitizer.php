@@ -174,8 +174,10 @@ final class ContextSanitizer
      *
      * @return array{context: array<string, string>|null, dropped: int, invalidContainer: bool}
      */
-    public static function sanitize($raw): array
-    {
+    public static function sanitize(
+        #[\SensitiveParameter]
+        $raw
+    ): array {
         if ($raw === null) {
             return ['context' => null, 'dropped' => 0, 'invalidContainer' => false];
         }

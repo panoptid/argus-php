@@ -71,11 +71,13 @@ final class ArgusFactoryTest extends TestCase
             }
 
             /**
+             * @param string $id
+             *
              * @return object
              */
-            public function get(string $id)
+            public function get($id)
             {
-                $this->requested[] = $id;
+                $this->requested[] = (string) $id;
                 if (!isset($this->services[$id])) {
                     throw new \RuntimeException('No definition for ' . $id);
                 }
@@ -83,7 +85,10 @@ final class ArgusFactoryTest extends TestCase
                 return $this->services[$id];
             }
 
-            public function has(string $id): bool
+            /**
+             * @param string $id
+             */
+            public function has($id): bool
             {
                 return isset($this->services[$id]);
             }
@@ -309,14 +314,19 @@ final class ArgusFactoryTest extends TestCase
     {
         $container = new class implements ContainerInterface {
             /**
+             * @param string $id
+             *
              * @return object
              */
-            public function get(string $id)
+            public function get($id)
             {
                 throw new \RuntimeException('circular reference');
             }
 
-            public function has(string $id): bool
+            /**
+             * @param string $id
+             */
+            public function has($id): bool
             {
                 return true;
             }

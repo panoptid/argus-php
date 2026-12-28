@@ -25,6 +25,7 @@ final class LoggerAdapter
     public const DEBUG = 'debug';
 
     private const MAX_MESSAGE_BYTES = 1000;
+    private const MIN_REDACTED_INT = 10000000;
 
     /**
      * @var object|callable|null
@@ -153,10 +154,41 @@ final class LoggerAdapter
         $patterns = [
             '/\bBearer\s+[^\s"\',;]+/i' => 'Bearer [REDACTED]',
             '/\barg_[A-Za-z0-9_\-]{8,}/' => '[REDACTED_KEY]',
-            '/(?<![0-9A-Za-z\-])\+?[0-9]{9,15}(?![0-9A-Za-z])/' => '[REDACTED_NUMBER]',
         ];
         foreach ($patterns as $pattern => $replacement) {
             $replaced = preg_replace($pattern, $replacement, $text);
+            if (is_string($replaced)) {
+                $text = $replaced;
+            }
+        }
+
+        // Preserve UUIDs, versioned entity hashes and ISO dates/timestamps while redacting
+        // plain (9..15-digit) runs first and formatted phone numbers second. Running plain
+        // numbers first prevents the formatted-number pattern from starting at an earlier
+        // short number or date, combining too many digits (>15), and leaving plain phones unmasked.
+        $keep = '(?<![0-9A-Za-z])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9A-Za-z])'
+            . '|\bv[1-9][0-9]*:[0-9a-f]{64}\b'
+            . '|\b(?:19|20)[0-9]{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])'
+            . '(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?(?![0-9A-Za-z-])';
+        $passes = [
+            '(?<![0-9A-Za-z])(\+?[0-9]{9,15})(?![0-9A-Za-z])',
+            '(?<![0-9A-Za-z])((?:\+?[0-9]{1,5}(?:[ -]?\(\+?[0-9]{1,5}\)[ -]?|[ -])|\(\+?[0-9]{1,5}\)[ -]?)[0-9]{1,10}(?:[ -][0-9]{1,10})*)(?![0-9A-Za-z])',
+        ];
+        foreach ($passes as $pass) {
+            $replaced = preg_replace_callback(
+                '/' . $keep . '|' . $pass . '/',
+                static function (array $match): string {
+                    $captured = $match[1] ?? '';
+                    if ($captured === '') {
+                        return $match[0];
+                    }
+                    $digits = preg_replace('/[^0-9]/', '', $captured);
+                    $count = is_string($digits) ? strlen($digits) : 0;
+
+                    return $count >= 9 ? '[REDACTED_NUMBER]' : $match[0];
+                },
+                $text
+            );
             if (is_string($replaced)) {
                 $text = $replaced;
             }
@@ -187,17 +219,43 @@ final class LoggerAdapter
     }
 
     /**
+     * Refuses serialization so masked secret values cannot leak into serialized payloads.
+     *
+     * @return array<string, mixed>
+     */
+    public function __serialize(): array
+    {
+        throw new \LogicException(self::class . ' cannot be serialized.');
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    public function __unserialize(array $data): void
+    {
+        throw new \LogicException(self::class . ' cannot be unserialized.');
+    }
+
+    /**
      * @param list<string> $secrets
      */
     private function addSecrets(
         #[\SensitiveParameter]
         array $secrets
     ): void {
+        $added = false;
         foreach ($secrets as $secret) {
             // Very short values would mask ordinary words; real secrets are never that short.
             if (is_string($secret) && strlen($secret) >= 6 && !in_array($secret, $this->secrets, true)) {
                 $this->secrets[] = $secret;
+                $added = true;
             }
+        }
+        if ($added && count($this->secrets) > 1) {
+            // Longest secrets first so a shorter prefix secret never leaves a suffix unredacted.
+            usort($this->secrets, static function (string $a, string $b): int {
+                return strlen($b) <=> strlen($a);
+            });
         }
     }
 
@@ -212,6 +270,14 @@ final class LoggerAdapter
         foreach ($context as $key => $value) {
             if (is_string($value)) {
                 $clean[$key] = $this->redact($value);
+            } elseif (is_int($value)) {
+                $clean[$key] = ($value >= self::MIN_REDACTED_INT || $value <= -self::MIN_REDACTED_INT)
+                    ? '[REDACTED_NUMBER]'
+                    : $value;
+            } elseif (is_float($value)) {
+                $clean[$key] = (is_finite($value) && ($value >= (float) self::MIN_REDACTED_INT || $value <= -(float) self::MIN_REDACTED_INT))
+                    ? '[REDACTED_NUMBER]'
+                    : $value;
             } elseif (is_array($value)) {
                 $clean[$key] = $depth < 3 ? $this->redactContext($value, $depth + 1) : '[...]';
             } elseif (is_scalar($value) || $value === null) {

@@ -6,6 +6,7 @@ namespace Panoptid\Argus\Tests;
 
 use Panoptid\Argus\Client;
 use Panoptid\Argus\Config;
+use Panoptid\Argus\ContextSanitizer;
 use Panoptid\Argus\Crypto\EntityHasher;
 use Panoptid\Argus\Log\LoggerAdapter;
 use Panoptid\Argus\Phone\PhoneNormalizerInterface;
@@ -358,6 +359,9 @@ final class ArchitectureTest extends TestCase
             [Client::class, 'evaluateOtpSend', ['params']],
             [Client::class, 'evaluateLoginAttempt', ['params']],
             [Client::class, 'normalizePhone', ['raw']],
+            [Client::class, 'resolveIp', ['params']],
+            [Client::class, 'scalarString', ['value']],
+            [ContextSanitizer::class, 'sanitize', ['raw']],
             [PhoneNormalizerInterface::class, 'normalize', ['raw']],
             [TransportInterface::class, 'request', ['headers']],
             [CurlTransport::class, 'request', ['headers']],
