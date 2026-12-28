@@ -173,7 +173,7 @@ final class CurlTransport implements TransportInterface
             return 0;
         }
 
-        if (stripos(ltrim($line), 'HTTP/') === 0) {
+        if (stripos($line, 'HTTP/') === 0) {
             $responseHeaders = [];
 
             return $length;

@@ -318,10 +318,25 @@ final class ClientNetIntelTest extends ClientTestCase
         }
     }
 
+    public function testLookupLogsWarningOnHttp400UnsupportedLocale(): void
+    {
+        $this->transport->queue(FakeTransport::problem(400, 'Invalid Parameter'));
+        $client = $this->client(['breakerFailureThreshold' => 1]);
+
+        self::assertNull($client->lookup(self::IP, ['locale' => 'id']));
+        self::assertSame('https://api.panoptid.online/lookup/' . self::IP . '?locale=id', $this->transport->last()['url']);
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE)->isOpen());
+        self::assertFalse($client->getCircuitBreaker(CircuitBreaker::ROUTE_NETINTEL)->isOpen());
+        self::assertCount(1, $this->logger->records);
+        self::assertSame('warning', $this->logger->records[0]['level']);
+        self::assertSame('Argus /lookup failed: http=400 err=Invalid Parameter', $this->logger->records[0]['message']);
+        self::assertSame(['operation' => 'lookup', 'http_status' => 400], $this->logger->records[0]['context']);
+    }
+
     /**
      * @dataProvider lookupNonAnswers
      */
-    public function testLookupTreatsPrivateAndUnknownAddressesAsNoData(Response $response, int $expectedLogRecords): void
+    public function testLookupTreatsNonSuccessResponsesAsNoDataWithoutTouchingBreaker(Response $response, int $expectedLogRecords): void
     {
         $this->transport->queue($response);
         $client = $this->client(['breakerFailureThreshold' => 1]);
@@ -343,7 +358,7 @@ final class ClientNetIntelTest extends ClientTestCase
     public static function lookupNonAnswers(): array
     {
         return [
-            'private address' => [FakeTransport::problem(400, 'Bad Request'), 0],
+            'bad request (private IP or invalid parameter)' => [FakeTransport::problem(400, 'Bad Request'), 1],
             'unknown address' => [FakeTransport::problem(404, 'Not Found'), 0],
             // The public route is limited per client address: it says nothing about the API key.
             'rate limited' => [FakeTransport::problem(429, 'Too Many Requests'), 1],

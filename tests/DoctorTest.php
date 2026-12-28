@@ -345,7 +345,9 @@ final class DoctorTest extends TestCase
             'fragment' => ['https://argus.example.com/#secret', 'https://argus.example.com/?[REDACTED]'],
             'control characters' => ["https://argus.example.com/\r\nX: y", 'https://argus.example.com/%0D%0AX: y'],
             'C1 controls and Bidi overrides stripped' => ["https://argus.example.com/\u{009B}31m\u{0085}\u{202E}\u{2066}path", 'https://argus.example.com/path'],
+            'raw 0x9B CSI in invalid UTF-8 stripped' => ["https://argus.example.com/\x9B31mpath", 'https://argus.example.com/path'],
             'arg token in path redacted' => ['https://argus.example.com/arg_live_secret1234/v1', 'https://argus.example.com/[REDACTED_KEY]/v1'],
+            'arg token preceded by control byte redacted' => ["https://argus.example.com/\x1barg_live_secret1234", 'https://argus.example.com/%1B[REDACTED_KEY]'],
             'long' => ['https://argus.example.com/' . str_repeat('a', 300), 'https://argus.example.com/' . str_repeat('a', 174) . '...'],
         ];
     }
@@ -421,7 +423,7 @@ final class DoctorTest extends TestCase
 
     public function testProbeSanitizesTransportErrorsAndParsesHttpDatesSafely(): void
     {
-        $dirtyError = "curl error 56: proxy \x1b[31mrejected\x1b[0m \u{009B}32m\u{202E}Bearer arg_live_supersecret123 " . self::KEY . "\r\nforged";
+        $dirtyError = "curl error 56: proxy \x1b[31mrejected\x1b[0m \u{009B}32m\x9B33m\u{202E}Bearer arg_live_supersecret123 " . self::KEY . "\r\nforged";
         $report = $this->doctor([Response::transportError($dirtyError)])->run([
             'apiKey' => self::KEY,
             'samples' => 3,
@@ -433,14 +435,16 @@ final class DoctorTest extends TestCase
         $combined = $reachability . Doctor::render($report) . (string) Doctor::toJson($report);
         self::assertStringNotContainsString("\x1b", $combined);
         self::assertStringNotContainsString("\u{009B}", $combined);
+        self::assertStringNotContainsString("\x9B", $combined);
         self::assertStringNotContainsString("\u{202E}", $combined);
         self::assertStringNotContainsString('arg_live_supersecret123', $combined);
         self::assertStringNotContainsString(self::KEY, $combined);
         self::assertStringNotContainsString("\r", $reachability);
         self::assertStringNotContainsString("\n", $reachability);
 
-        // Relative or malformed Date headers must not trigger PHP warnings or be treated as valid server clocks.
-        foreach (['not-a-date', 'yesterday', '+1 hour', "Fri, 15 Jan 2027 08:00:00 GMT\r\nX: 1"] as $badDate) {
+        // Relative, malformed or two-digit-year IMF-fixdate Date headers must not trigger PHP warnings
+        // or be treated as valid server clocks.
+        foreach (['not-a-date', 'yesterday', '+1 hour', 'Fri, 15 Jan 27 08:00:00 GMT', "Fri, 15 Jan 2027 08:00:00 GMT\r\nX: 1"] as $badDate) {
             $badDateResponse = new Response(200, ['Date' => $badDate], '{"ip":"8.8.8.8"}', '', ['total_ms' => 50.0, 'connect_ms' => 10.0]);
             $badReport = $this->doctor([$badDateResponse])->run(['apiKey' => self::KEY, 'samples' => 3]);
             self::assertSame(Doctor::WARN, self::check($badReport, 'clock')['status'], 'invalid date: ' . $badDate);
@@ -607,6 +611,13 @@ final class DoctorTest extends TestCase
         self::assertStringNotContainsString("\x1b", $output);
         self::assertStringNotContainsString("\u{202E}", $output);
         self::assertStringNotContainsString('arg_secret_12345678', $output);
+
+        foreach (['-kSecretValue', '--api-key:SecretValue', 'BareSecretValue'] as $secretArg) {
+            [$code, $output] = self::runCommand([$secretArg]);
+            self::assertSame(2, $code);
+            self::assertStringContainsString('Unknown or invalid option: argument #1', $output);
+            self::assertStringNotContainsString('SecretValue', $output);
+        }
     }
 
     public function testCommandLineAgainstALoopbackServer(): void

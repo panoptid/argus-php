@@ -478,7 +478,7 @@ with `isFailOpen() === true`, a `null` decision id, and a reason:
 | No valid client IP | `invalid_ip` | warning | untouched |
 | Timeout, DNS, TLS or connection error | `transport_error` | warning | counts as a failure |
 | HTTP 5xx, or an unexpected redirect | `http_503`, ... | warning | counts as a failure |
-| HTTP 200 that is not a decision | `invalid_response` | warning | counts as a failure (empty/unknown verdict strings leave the breaker untouched) |
+| HTTP 200 that is not a decision | `invalid_response` | warning | counts as a failure (an HTTP 200 with a string verdict outside `allow`/`challenge`/`block` records a breaker success because Argus itself answered cleanly) |
 | HTTP 401, 403 or 404 | `http_401`, ... | **error** | opens that route's breaker for `breakerMisconfigOpenSeconds` after `breakerMisconfigurationThreshold` consecutive responses (default 2) |
 | HTTP 429 | `rate_limited` | warning | opens that route's breaker for the `Retry-After` time, capped at `breakerMaxRetryAfter` (default 30 s) |
 | Other 4xx (422 validation, 409 conflict) | `http_422`, ... | **error** | untouched (Argus is healthy; the request is wrong) |
@@ -569,7 +569,9 @@ characters is replaced by its SHA-256, so the same input still maps to the same 
 
 Each takes the decision id (or `null`) and an optional Unix time, and returns an
 `EventOutcomeResult` (`isSuccess()`, `isAccepted()`, `isDeduplicated()`,
-`isDeferred()`, `getStatusCode()`, `getReason()`).
+`isDeferred()`, `getStatusCode()`, `getReason()`). A malformed or non-JSON HTTP 202
+response fails with `EventOutcomeResult::REASON_INVALID_RESPONSE` (`invalid_response`)
+and counts as a circuit breaker failure.
 
 | Method | Event type | Call it when |
 |---|---|---|
@@ -601,6 +603,9 @@ $geoRu = $argus->lookup('203.0.113.7', ['locale' => 'ru', 'extended' => true]);
 `getDegradedSignals()`, `isPrivateIp()` and `toArray()`. Both methods return `null`
 for anything that is not an IP address. IPv6 addresses are sent as they are.
 `lookup()` accepts optional `'locale'` (string) and `'extended'` (`bool`) options.
+Supported `locale` values are case-sensitive: `en`, `de`, `es`, `fr`, `ja`, `pt-BR`,
+`ru`, and `zh-CN` (an unsupported locale causes HTTP 400, logs a warning, and returns
+`null`).
 
 ## Privacy and hashing
 
@@ -818,6 +823,8 @@ A refused `--base-url` is printed with its credentials, query and fragment redac
 `--json` emits the canonical cross-SDK schema v2 (`schema_version: 2`, `sdk`,
 `version`, `base_url`, `ok`, `checks`, and optional `latency_ms` and
 `recommended_timeouts_ms` objects omitted when network checks are skipped or fail).
+In `latency_ms`, `argus-php` emits `cold_connect_p95` and `cold_total_p95` and omits
+`keep_alive_p95`, because `argus-doctor` in PHP measures cold connections only.
 Exit status: 0 when no check failed, 1 otherwise, 2 on a usage error or when the
 report cannot be printed. Run it on the production host, as the user PHP runs as.
 

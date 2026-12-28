@@ -11,7 +11,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - Optional `$options` parameter on `Client::lookup(string $ip, array $options = [])` and
   `Yii2\ArgusClient::lookup(string $ip, array $options = [])` supporting `'locale'`
-  (validated BCP-47 tag) and `'extended'` (`bool` -> `extended=1`).
+  (validated BCP-47 tag; server supports `en`, `de`, `es`, `fr`, `ja`, `pt-BR`, `ru`,
+  `zh-CN`, case-sensitive; HTTP 400 responses such as unsupported locales log a warning
+  and return `null`) and `'extended'` (`bool` -> `extended=1`).
+  **Subclass compatibility note:** adding an optional parameter to a non-final method
+  causes a signature compatibility error on PHP 8+ (warning on PHP 7.4) for custom
+  subclasses overriding `lookup(string $ip)`. If you subclass `Client` or
+  `Yii2\ArgusClient` and override `lookup()`, update the signature to
+  `lookup(string $ip, array $options = []): ?array`.
 - `--version` option on `bin/argus-doctor` printing `argus-doctor <version>`.
 - `Decision::REASON_INTERNAL_ERROR` (`'internal_error'`), `Decision::isValidAction()`,
   `EventOutcomeResult::REASON_INTERNAL_ERROR` (`'internal_error'`),
@@ -29,7 +36,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **Breaking (`argus-doctor --json`):** `argus-doctor --json` (`Doctor::toJson()`) now
   emits the canonical cross-SDK JSON schema v2 (`schema_version: 2`, `sdk: "argus-php"`,
   `version`, `base_url`, `ok`, `checks`, and optional `latency_ms` and
-  `recommended_timeouts_ms` objects omitted when null).
+  `recommended_timeouts_ms` objects omitted when null). In `latency_ms`, `argus-php`
+  emits `cold_connect_p95` and `cold_total_p95` and omits `keep_alive_p95` because
+  `argus-doctor` in PHP measures cold connections only.
 - Aligned `SECURITY.md` with the organization security policy (GitHub Security
   Advisories and `security@panoptid.online`, no public-issue fallback, 48-hour
   acknowledgement SLA).
@@ -45,8 +54,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `isAccepted() === false`.
 - `POST /v1/evaluate` HTTP 200 now rejects empty or unknown `decision` verdicts (`""`,
   `"foo"`, anything outside `allow`/`challenge`/`block`) by returning a fail-open
-  `Decision` (`isFailOpen() === true`, reason `invalid_response`) without tripping the
-  circuit breaker.
+  `Decision` (`isFailOpen() === true`, reason `invalid_response`) while recording a
+  circuit breaker success so a half-open breaker recovers cleanly without tripping.
 - `CurlTransport` now clears response headers on each `HTTP/` status line (preventing
   `100 Continue` / `1xx` interim header leakage) and aborts transfers whose cumulative
   response headers exceed 64 KiB (`65536` bytes) or `256` lines.

@@ -232,6 +232,8 @@ final class CurlTransportTest extends TestCase
             "\r\n",
             "HTTP/1.1 200 OK\r\n",
             "Content-Type: application/json\r\n",
+            "Retry-After: 12\r\n",
+            " HTTP/1.1 folded-continuation\r\n",
             "X-Final: ok\r\n",
             "\r\n",
         ];
@@ -242,7 +244,7 @@ final class CurlTransportTest extends TestCase
             );
         }
         self::assertSame('', $error);
-        self::assertSame(['content-type' => 'application/json', 'x-final' => 'ok'], $headers);
+        self::assertSame(['content-type' => 'application/json', 'retry-after' => '12', 'x-final' => 'ok'], $headers);
         self::assertSame(count($sequence), $lines);
         self::assertSame(strlen(implode('', $sequence)), $bytes);
 

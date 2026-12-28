@@ -70,6 +70,8 @@ jobs:
 
       - name: Install dependencies (lowest)
         if: matrix.dependencies == 'lowest'
+        # Composer's built-in security advisory blocking may keep dev packages such as
+        # yiisoft/yii2 on the lowest non-vulnerable patch release rather than the raw floor.
         run: composer update --prefer-lowest --no-interaction --no-progress --prefer-dist --no-scripts
 
       - name: Run the test suite

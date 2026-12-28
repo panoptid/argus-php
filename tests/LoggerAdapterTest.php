@@ -147,6 +147,18 @@ final class LoggerAdapterTest extends TestCase
             'formatted international phone' => ['tel=+7 (999) 123-45-67;', 'tel=[REDACTED_NUMBER];'],
             'hyphen-preceded digit run' => ['ref-1234567890', 'ref-[REDACTED_NUMBER]'],
             'leading hyphen digit run' => ['-1234567890', '-[REDACTED_NUMBER]'],
+            'plain phones after status code' => [
+                'http 422 5551234567 5559876543',
+                'http 422 [REDACTED_NUMBER] [REDACTED_NUMBER]',
+            ],
+            'plain phone after ISO date' => [
+                '2026-12-28 0812345678',
+                '2026-12-28 [REDACTED_NUMBER]',
+            ],
+            'plain phone between short numbers' => [
+                'ids 12345 0812345678 90123',
+                'ids 12345 [REDACTED_NUMBER] 90123',
+            ],
             'short numbers stay' => ['http=503 retry in 15 s, 12345678', 'http=503 retry in 15 s, 12345678'],
             'decision id stays' => [
                 'decision 019b1234-5678-7abc-8def-0123456789ab',
@@ -155,6 +167,14 @@ final class LoggerAdapterTest extends TestCase
             'decision id with all-digit tail stays' => [
                 'decision 019b1234-5678-7abc-8def-012345678901',
                 'decision 019b1234-5678-7abc-8def-012345678901',
+            ],
+            'prefixed decision id with all-digit tail stays' => [
+                'req_019b1234-5678-7abc-8def-012345678901',
+                'req_019b1234-5678-7abc-8def-012345678901',
+            ],
+            'ISO date followed by short number stays' => [
+                '2026-12-28 10 items',
+                '2026-12-28 10 items',
             ],
             'ISO timestamp stays' => [
                 'occurred_at 2026-12-28 08:46:23 ok',

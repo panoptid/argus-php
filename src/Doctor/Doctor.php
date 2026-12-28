@@ -265,6 +265,9 @@ final class Doctor
             '',
             $url
         );
+        if (preg_match('//u', $url) !== 1) {
+            $url = (string) preg_replace('/\x9B[\x30-\x3F]*[\x20-\x2F]*[\x40-\x7E]|[\x80-\x9F]/', '', $url);
+        }
         $unicodeCleaned = preg_replace('/\p{Cf}/u', '', $url);
         if (is_string($unicodeCleaned)) {
             $url = $unicodeCleaned;
@@ -278,7 +281,7 @@ final class Doctor
         );
         $url = (string) preg_replace('#\A((?:[A-Za-z][A-Za-z0-9+.\-]*:)?//)?[^/?\#]*@#', '$1[REDACTED]@', $url);
         $url = (string) preg_replace('/[?#].*\z/s', '?[REDACTED]', $url);
-        $url = (string) preg_replace('/\barg_[A-Za-z0-9_\-]{6,}/', '[REDACTED_KEY]', $url);
+        $url = (string) preg_replace('/arg_[A-Za-z0-9_\-]{6,}/', '[REDACTED_KEY]', $url);
 
         return strlen($url) > 200 ? substr($url, 0, 200) . '...' : $url;
     }
@@ -314,6 +317,9 @@ final class Doctor
             '',
             $text
         );
+        if (preg_match('//u', $text) !== 1) {
+            $text = (string) preg_replace('/\x9B[\x30-\x3F]*[\x20-\x2F]*[\x40-\x7E]|[\x80-\x9F]/', '', $text);
+        }
         $unicodeCleaned = preg_replace('/\p{Cf}/u', '', $text);
         if (is_string($unicodeCleaned)) {
             $text = $unicodeCleaned;
@@ -347,17 +353,25 @@ final class Doctor
     }
 
     /**
-     * Strips option values after "=" and sanitizes terminal controls/secrets before
-     * echoing an unknown or invalid CLI argument to STDERR.
+     * Strips option values after "=" and only echoes clean option names (--name or -x);
+     * anything else (such as -kSecret, --api-key:Secret or a bare positional secret) is
+     * replaced by its argument position so a secret passed on the command line never leaks.
      */
-    public static function sanitizeCliArgument(string $argument): string
+    public static function sanitizeCliArgument(string $argument, ?int $position = null): string
     {
         $eq = strpos($argument, '=');
         if ($eq !== false) {
-            $argument = $eq > 0 ? substr($argument, 0, $eq) : '=';
+            $argument = $eq > 0 ? substr($argument, 0, $eq) : '';
         }
 
-        return self::sanitizeText($argument, [], 64);
+        $cleaned = self::sanitizeText($argument, [], 64);
+        if (preg_match('/\A--[A-Za-z][A-Za-z0-9-]{0,61}\z/', $cleaned) === 1
+            || preg_match('/\A-[A-Za-z]\z/', $cleaned) === 1
+        ) {
+            return $cleaned;
+        }
+
+        return $position !== null ? sprintf('argument #%d', $position) : '[redacted argument]';
     }
 
     /**
@@ -802,20 +816,23 @@ final class Doctor
 
         $utc = new \DateTimeZone('UTC');
         $formats = [
-            '!D, d M Y H:i:s \G\M\T',
-            '!D, d M Y H:i:s O',
-            '!D, j M Y H:i:s T',
-            '!D, j M Y H:i:s O',
-            '!l, d-M-y H:i:s \G\M\T',
+            '!D, d M Y H:i:s \G\M\T' => true,
+            '!D, d M Y H:i:s O' => true,
+            '!D, j M Y H:i:s T' => true,
+            '!D, j M Y H:i:s O' => true,
+            '!l, d-M-y H:i:s \G\M\T' => false,
         ];
 
-        foreach ($formats as $format) {
+        foreach ($formats as $format => $requireFourDigitYear) {
             $parsed = \DateTimeImmutable::createFromFormat($format, $value, $utc);
             if ($parsed === false) {
                 continue;
             }
             $errors = \DateTimeImmutable::getLastErrors();
             if (is_array($errors) && ($errors['warning_count'] > 0 || $errors['error_count'] > 0)) {
+                continue;
+            }
+            if ($requireFourDigitYear && (int) $parsed->format('Y') < 1000) {
                 continue;
             }
 
@@ -827,7 +844,9 @@ final class Doctor
             $parsed = \DateTimeImmutable::createFromFormat('!D M j H:i:s Y', $collapsed, $utc);
             if ($parsed !== false) {
                 $errors = \DateTimeImmutable::getLastErrors();
-                if (!is_array($errors) || ($errors['warning_count'] === 0 && $errors['error_count'] === 0)) {
+                if ((!is_array($errors) || ($errors['warning_count'] === 0 && $errors['error_count'] === 0))
+                    && (int) $parsed->format('Y') >= 1000
+                ) {
                     return $parsed->getTimestamp();
                 }
             }

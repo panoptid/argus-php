@@ -356,7 +356,9 @@ class ArgusClient extends Component
     /**
      * Public geolocation of an address (GET /lookup/{ip}).
      *
-     * @param array<string, mixed> $options Optional "locale" (string) and "extended" (bool).
+     * @param array<string, mixed> $options Optional "locale" (string; server supports
+     *                                      "en", "de", "es", "fr", "ja", "pt-BR", "ru", "zh-CN",
+     *                                      case-sensitive) and "extended" (bool).
      *
      * @return array<mixed>|null
      */

@@ -348,7 +348,10 @@ class Client
      * its own per-address rate limit) never open the breaker of the antifraud calls.
      *
      * @param array<string, mixed> $options Optional query parameters:
-     *                                      - locale (string): preferred response language (e.g. "ru", "en", "pt-BR")
+     *                                      - locale (string): preferred response language; the Argus server
+     *                                        supports "en", "de", "es", "fr", "ja", "pt-BR", "ru", and "zh-CN"
+     *                                        (case-sensitive). Unsupported values trigger HTTP 400 (logged at
+     *                                        warning level) and return null.
      *                                      - extended (bool): request extended geolocation fields (extended=1)
      *
      * @return array<mixed>|null The decoded response ("ip", "country", "city", "location",
@@ -387,8 +390,8 @@ class Client
             if ($status === 200 && is_array($body)) {
                 return $body;
             }
-            if ($status === 400 || $status === 404) {
-                // A private or unknown address is an answer, not a failure.
+            if ($status === 404) {
+                // An unknown address is an answer, not a failure.
                 return null;
             }
 
@@ -640,6 +643,7 @@ class Client
             $body = $response->getDecodedBody();
             $verdict = is_array($body) ? ($body['decision'] ?? null) : null;
             if (is_array($body) && is_string($verdict)) {
+                $breaker->recordSuccess();
                 if (!Decision::isValidAction($verdict)) {
                     $this->logger->warning(
                         sprintf('Argus /v1/evaluate fail-open: type=%s http=200 err=unknown decision verdict', $eventType),
@@ -648,7 +652,6 @@ class Client
 
                     return Decision::failOpen(Decision::REASON_INVALID_RESPONSE);
                 }
-                $breaker->recordSuccess();
 
                 return Decision::fromResponse($body);
             }

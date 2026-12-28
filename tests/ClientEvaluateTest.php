@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Panoptid\Argus\Tests;
 
+use Panoptid\Argus\CircuitBreaker\AtomicStateStoreInterface;
 use Panoptid\Argus\CircuitBreaker\CircuitBreaker;
 use Panoptid\Argus\CircuitBreaker\Psr16StateStore;
 use Panoptid\Argus\Client;
@@ -773,6 +774,114 @@ final class ClientEvaluateTest extends ClientTestCase
             'unknown quarantine' => ['quarantine'],
             'uppercase ALLOW' => ['ALLOW'],
         ];
+    }
+
+    public function testUnknownVerdictClosesHalfOpenBreakerAndReleasesAtomicProbeLease(): void
+    {
+        $atomicStore = new class implements AtomicStateStoreInterface {
+            /**
+             * @var array<string, int>
+             */
+            private array $items = [];
+
+            public function get(string $key): ?int
+            {
+                return $this->items[$key] ?? null;
+            }
+
+            public function set(string $key, int $value, int $ttlSeconds): void
+            {
+                $this->items[$key] = $value;
+            }
+
+            public function delete(string $key): void
+            {
+                unset($this->items[$key]);
+            }
+
+            public function increment(string $key, int $ttlSeconds, int $maxValue): ?int
+            {
+                $current = $this->items[$key] ?? 0;
+                $next = $current >= $maxValue ? $maxValue : $current + 1;
+                $this->items[$key] = $next;
+
+                return $next;
+            }
+
+            public function setIntMax(string $key, int $value, int $ttlSeconds): void
+            {
+                if (!isset($this->items[$key]) || $this->items[$key] < $value) {
+                    $this->items[$key] = $value;
+                }
+            }
+
+            public function acquireProbeLease(string $key, int $ttlSeconds): bool
+            {
+                if (isset($this->items[$key])) {
+                    return false;
+                }
+                $this->items[$key] = 1;
+
+                return true;
+            }
+        };
+
+        $client = new Client(
+            new Config(self::KEY, self::SECRET, ['breakerFailureThreshold' => 2]),
+            $this->transport,
+            $atomicStore,
+            $this->logger
+        );
+
+        // Seed evaluate breaker into half-open state (open window ended 1 second ago).
+        $evalBreaker = $client->getCircuitBreaker(CircuitBreaker::ROUTE_EVALUATE);
+        $atomicStore->set($evalBreaker->getOpenUntilKey(), time() - 1, 60);
+        $atomicStore->set($evalBreaker->getFailuresKey(), 1, 60);
+
+        $this->transport->queue(
+            FakeTransport::decision(['decision' => 'foo']),
+            FakeTransport::decision(['decision' => 'block'])
+        );
+
+        // Half-open probe answers HTTP 200 with an unknown verdict: fail-open, but Argus is healthy,
+        // so the breaker closes and releases the atomic probe lease.
+        $probe = $client->evaluateOtpSend(['ip' => self::IP]);
+        self::assertTrue($probe->isAllow());
+        self::assertTrue($probe->isFailOpen());
+        self::assertSame(Decision::REASON_INVALID_RESPONSE, $probe->getFailOpenReason());
+        self::assertFalse($evalBreaker->isOpen());
+        self::assertNull($atomicStore->get($evalBreaker->getOpenUntilKey()));
+        self::assertNull($atomicStore->get($evalBreaker->getProbeKey()));
+        self::assertNull($atomicStore->get($evalBreaker->getFailuresKey()));
+
+        // Next call must reach Argus immediately rather than hitting a held probe lease.
+        $next = $client->evaluateOtpSend(['ip' => self::IP]);
+        self::assertTrue($next->isBlock());
+        self::assertFalse($next->isFailOpen());
+        self::assertSame(2, $this->transport->count());
+    }
+
+    public function testUnknownVerdictResetsConsecutiveFailureStreak(): void
+    {
+        $this->transport->queue(
+            FakeTransport::problem(503, 'Service Unavailable'),
+            FakeTransport::decision(['decision' => 'foo']),
+            FakeTransport::problem(503, 'Service Unavailable')
+        );
+        $client = $this->client(['breakerFailureThreshold' => 2]);
+
+        $first = $client->evaluateOtpSend(['ip' => self::IP]);
+        self::assertSame('http_503', $first->getFailOpenReason());
+        self::assertFalse($client->getCircuitBreaker()->isOpen());
+
+        $second = $client->evaluateOtpSend(['ip' => self::IP]);
+        self::assertSame(Decision::REASON_INVALID_RESPONSE, $second->getFailOpenReason());
+        self::assertFalse($client->getCircuitBreaker()->isOpen());
+
+        $third = $client->evaluateOtpSend(['ip' => self::IP]);
+        self::assertSame('http_503', $third->getFailOpenReason());
+        self::assertFalse($client->getCircuitBreaker()->isOpen(), 'unknown HTTP 200 verdict resets the failure streak');
+        self::assertSame(3, $this->transport->count());
     }
 
     /**

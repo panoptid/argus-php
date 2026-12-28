@@ -162,35 +162,36 @@ final class LoggerAdapter
             }
         }
 
-        // Preserve UUIDs, versioned entity hashes and ISO timestamps while redacting
-        // both plain (including hyphen-preceded) 9..15-digit runs and formatted phone numbers.
-        $phonePattern = '/'
-            . '\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b'
+        // Preserve UUIDs, versioned entity hashes and ISO dates/timestamps while redacting
+        // plain (9..15-digit) runs first and formatted phone numbers second. Running plain
+        // numbers first prevents the formatted-number pattern from starting at an earlier
+        // short number or date, combining too many digits (>15), and leaving plain phones unmasked.
+        $keep = '(?<![0-9A-Za-z])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9A-Za-z])'
             . '|\bv[1-9][0-9]*:[0-9a-f]{64}\b'
-            . '|\b[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?\b'
-            . '|(?<![0-9A-Za-z])(\+?[0-9]{9,15})(?![0-9A-Za-z])'
-            . '|(?<![0-9A-Za-z])((?:\+?[0-9]{1,5}(?:[ -]?\(\+?[0-9]{1,5}\)[ -]?|[ -])|\(\+?[0-9]{1,5}\)[ -]?)[0-9]{1,10}(?:[ -][0-9]{1,10}){0,4})(?![0-9A-Za-z])'
-            . '/';
-        $replaced = preg_replace_callback(
-            $phonePattern,
-            static function (array $match): string {
-                if (($match[1] ?? '') !== '') {
-                    return '[REDACTED_NUMBER]';
-                }
-                $formatted = $match[2] ?? '';
-                if ($formatted !== '') {
-                    $digits = preg_replace('/[^0-9]/', '', $formatted);
+            . '|\b(?:19|20)[0-9]{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])'
+            . '(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?(?![0-9A-Za-z-])';
+        $passes = [
+            '(?<![0-9A-Za-z])(\+?[0-9]{9,15})(?![0-9A-Za-z])',
+            '(?<![0-9A-Za-z])((?:\+?[0-9]{1,5}(?:[ -]?\(\+?[0-9]{1,5}\)[ -]?|[ -])|\(\+?[0-9]{1,5}\)[ -]?)[0-9]{1,10}(?:[ -][0-9]{1,10}){0,4})(?![0-9A-Za-z])',
+        ];
+        foreach ($passes as $pass) {
+            $replaced = preg_replace_callback(
+                '/' . $keep . '|' . $pass . '/',
+                static function (array $match): string {
+                    $captured = $match[1] ?? '';
+                    if ($captured === '') {
+                        return $match[0];
+                    }
+                    $digits = preg_replace('/[^0-9]/', '', $captured);
                     $count = is_string($digits) ? strlen($digits) : 0;
 
                     return $count >= 9 && $count <= 15 ? '[REDACTED_NUMBER]' : $match[0];
-                }
-
-                return $match[0];
-            },
-            $text
-        );
-        if (is_string($replaced)) {
-            $text = $replaced;
+                },
+                $text
+            );
+            if (is_string($replaced)) {
+                $text = $replaced;
+            }
         }
 
         $text = (string) preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '?', $text);
