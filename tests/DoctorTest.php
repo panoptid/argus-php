@@ -322,6 +322,111 @@ final class DoctorTest extends TestCase
         self::assertStringNotContainsString('leaked-token', $rendered);
     }
 
+    public function testAcceptedEndpointDisplayUrlIsRedactedWhileRawUrlIsProbed(): void
+    {
+        $pathToken = 'arg_live_0123456789';
+        $report = $this->doctor([self::response(200)])->run([
+            'baseUrl' => 'https://api.example.com/' . $pathToken . '/',
+            'apiKey' => self::KEY,
+            'hmacSecret' => self::SECRET,
+            'samples' => 3,
+        ]);
+
+        self::assertTrue($report['ok']);
+        self::assertSame('https://api.example.com/[REDACTED_KEY]', $report['baseUrl']);
+        self::assertSame(Doctor::OK, self::check($report, 'config')['status']);
+        self::assertSame(
+            'Endpoint https://api.example.com/[REDACTED_KEY] is acceptable.',
+            self::check($report, 'config')['message']
+        );
+
+        $json = Doctor::toJson($report);
+        self::assertIsString($json);
+        $decoded = json_decode($json, true);
+        self::assertIsArray($decoded);
+        self::assertSame('https://api.example.com/[REDACTED_KEY]', $decoded['base_url']);
+
+        $rendered = Doctor::render($report) . $json;
+        self::assertStringNotContainsString($pathToken, $rendered);
+        self::assertStringNotContainsString(self::KEY, $rendered);
+        self::assertStringNotContainsString(self::SECRET, $rendered);
+
+        self::assertCount(3, $this->transports);
+        foreach ($this->transports as $transport) {
+            self::assertSame(
+                'https://api.example.com/' . $pathToken . '/v1/netintel/8.8.8.8',
+                $transport->last()['url']
+            );
+        }
+    }
+
+    public function testUnreachableAcceptedEndpointRedactsSecretsInReachabilityOutput(): void
+    {
+        $pathToken = 'arg_live_0123456789';
+        $opaqueKey = 'opaque-secret-token-987654';
+        $rawBase = 'https://api.example.com/' . $pathToken . '/' . $opaqueKey;
+        $report = $this->doctor([
+            Response::transportError('curl error 28: failed to connect to ' . $rawBase . '/v1/netintel/8.8.8.8'),
+        ])->run([
+            'baseUrl' => $rawBase . '/',
+            'apiKey' => $opaqueKey,
+            'hmacSecret' => self::SECRET,
+            'samples' => 3,
+        ]);
+
+        self::assertFalse($report['ok']);
+        self::assertSame('https://api.example.com/[REDACTED_KEY]/[REDACTED]', $report['baseUrl']);
+        self::assertSame(
+            'Endpoint https://api.example.com/[REDACTED_KEY]/[REDACTED] is acceptable.',
+            self::check($report, 'config')['message']
+        );
+        $reachability = self::check($report, 'reachability');
+        self::assertSame(Doctor::FAIL, $reachability['status']);
+        self::assertStringContainsString(
+            'No HTTP response from https://api.example.com/[REDACTED_KEY]/[REDACTED] in 3 attempt(s):',
+            $reachability['message']
+        );
+
+        $rendered = Doctor::render($report) . (string) Doctor::toJson($report);
+        self::assertStringNotContainsString($pathToken, $rendered);
+        self::assertStringNotContainsString($opaqueKey, $rendered);
+        self::assertStringNotContainsString(self::SECRET, $rendered);
+
+        self::assertCount(3, $this->transports);
+        foreach ($this->transports as $transport) {
+            self::assertSame($rawBase . '/v1/netintel/8.8.8.8', $transport->last()['url']);
+        }
+    }
+
+    public function testAcceptedEndpointStripsBidiControlsAndRedactsTokensWithoutNetwork(): void
+    {
+        $report = $this->doctor([self::response(200)])->run([
+            'network' => false,
+            'baseUrl' => "https://api.example.com/\u{202E}arg_live_0123456789",
+        ]);
+
+        self::assertTrue($report['ok']);
+        self::assertSame('https://api.example.com/[REDACTED_KEY]', $report['baseUrl']);
+        self::assertSame(
+            'Endpoint https://api.example.com/[REDACTED_KEY] is acceptable.',
+            self::check($report, 'config')['message']
+        );
+        $rendered = Doctor::render($report) . (string) Doctor::toJson($report);
+        self::assertStringNotContainsString('arg_live_0123456789', $rendered);
+        self::assertStringNotContainsString("\u{202E}", $rendered);
+    }
+
+    public function testRedactUrlMasksConfiguredSecretsLongestFirst(): void
+    {
+        self::assertSame(
+            'https://api.example.com/[REDACTED]/v1',
+            Doctor::redactUrl(
+                'https://api.example.com/secret-prefix-extended/v1',
+                ['secret-prefix', 'secret-prefix-extended']
+            )
+        );
+    }
+
     /**
      * @dataProvider urlsToRedact
      */
