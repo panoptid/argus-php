@@ -128,8 +128,17 @@ final class Doctor
             $checks[] = $check;
         }
 
+        $secrets = [];
+        if ($apiKey !== '') {
+            $secrets[] = $apiKey;
+        }
+        if ($hmacSecret !== '') {
+            $secrets[] = $hmacSecret;
+        }
+
         // Validate the endpoint with the real rules, without requiring real credentials.
         $normalizedBaseUrl = null;
+        $displayBaseUrl = self::redactUrl($baseUrl, $secrets);
         try {
             $config = new Config(
                 $apiKey !== '' ? $apiKey : 'doctor-placeholder-key',
@@ -137,7 +146,8 @@ final class Doctor
                 ['baseUrl' => $baseUrl]
             );
             $normalizedBaseUrl = $config->getBaseUrl();
-            $checks[] = self::check('config', self::OK, 'Endpoint ' . $normalizedBaseUrl . ' is acceptable.');
+            $displayBaseUrl = self::redactUrl($normalizedBaseUrl, $secrets);
+            $checks[] = self::check('config', self::OK, 'Endpoint ' . $displayBaseUrl . ' is acceptable.');
         } catch (\Throwable $e) {
             // Configuration messages never quote the URL; the report shows it redacted.
             $checks[] = self::check('config', self::FAIL, $e->getMessage());
@@ -146,7 +156,7 @@ final class Doctor
         if (!$network) {
             $checks[] = self::check('network', self::INFO, 'Network checks skipped (--no-network).');
         } elseif ($normalizedBaseUrl !== null && extension_loaded('curl')) {
-            $probe = $this->probe($normalizedBaseUrl, $apiKey, $samples);
+            $probe = $this->probe($normalizedBaseUrl, $displayBaseUrl, $apiKey, $samples, $secrets);
             foreach ($probe['checks'] as $check) {
                 $checks[] = $check;
             }
@@ -163,7 +173,7 @@ final class Doctor
 
         return [
             'version' => Client::VERSION,
-            'baseUrl' => $normalizedBaseUrl ?? self::redactUrl($baseUrl),
+            'baseUrl' => $displayBaseUrl,
             'checks' => $checks,
             'latencyMs' => $latencyMs,
             'recommendation' => $recommendation,
@@ -252,12 +262,18 @@ final class Doctor
     }
 
     /**
-     * Makes a URL that was refused safe to print: credentials ("user:password@"), the
-     * query string, the fragment and Argus tokens are redacted, C1/Bidi controls are
-     * stripped, C0 control characters are percent-encoded, and the result is cut to 200 bytes.
+     * Makes a URL safe to display: credentials ("user:password@"), the query string,
+     * the fragment, configured secrets and Argus tokens are redacted, C1/Bidi controls
+     * are stripped, C0 control characters are percent-encoded, and the result is cut to
+     * 200 bytes.
+     *
+     * @param list<string> $secrets
      */
-    public static function redactUrl(string $url): string
-    {
+    public static function redactUrl(
+        string $url,
+        #[\SensitiveParameter]
+        array $secrets = []
+    ): string {
         // Strip C1 CSI sequences, C1 control characters and Bidi / Format (Cf) overrides
         // (byte-level first so invalid UTF-8 never drops the rest of the URL).
         $url = (string) preg_replace(
@@ -281,6 +297,8 @@ final class Doctor
         );
         $url = (string) preg_replace('#\A((?:[A-Za-z][A-Za-z0-9+.\-]*:)?//)?[^/?\#]*@#', '$1[REDACTED]@', $url);
         $url = (string) preg_replace('/[?#].*\z/s', '?[REDACTED]', $url);
+        // A URL may carry a secret verbatim or percent-encoded.
+        $url = self::maskConfiguredSecrets($url, self::expandUrlSecrets($secrets));
         $url = (string) preg_replace('/arg_[A-Za-z0-9_\-]{6,}/', '[REDACTED_KEY]', $url);
 
         return strlen($url) > 200 ? substr($url, 0, 200) . '...' : $url;
@@ -325,18 +343,7 @@ final class Doctor
             $text = $unicodeCleaned;
         }
 
-        $masked = [];
-        foreach ($secrets as $secret) {
-            if (is_string($secret) && strlen($secret) >= 6 && !in_array($secret, $masked, true)) {
-                $masked[] = $secret;
-            }
-        }
-        if ($masked !== []) {
-            usort($masked, static function (string $a, string $b): int {
-                return strlen($b) <=> strlen($a);
-            });
-            $text = str_replace($masked, '[REDACTED]', $text);
-        }
+        $text = self::maskConfiguredSecrets($text, $secrets);
 
         $secretPatterns = [
             '/\bBearer\s+[^\s"\',;]+/i' => 'Bearer [REDACTED]',
@@ -350,6 +357,69 @@ final class Doctor
         }
 
         return strlen($text) > $maxBytes ? substr($text, 0, $maxBytes) . '...' : $text;
+    }
+
+    /**
+     * @param list<string> $secrets
+     */
+    private static function maskConfiguredSecrets(
+        string $text,
+        #[\SensitiveParameter]
+        array $secrets
+    ): string {
+        $masked = [];
+        foreach ($secrets as $secret) {
+            if (is_string($secret) && strlen($secret) >= 6 && !in_array($secret, $masked, true)) {
+                $masked[] = $secret;
+            }
+        }
+        if ($masked === []) {
+            return $text;
+        }
+        usort($masked, static function (string $a, string $b): int {
+            return strlen($b) <=> strlen($a);
+        });
+
+        return str_replace($masked, '[REDACTED]', $text);
+    }
+
+    /**
+     * Expands configured secrets to include their RFC 3986 percent-encoded forms
+     * (both uppercase and lowercase hex) so secrets carried in a URL are still masked.
+     *
+     * @param list<string> $secrets
+     *
+     * @return list<string>
+     */
+    private static function expandUrlSecrets(
+        #[\SensitiveParameter]
+        array $secrets
+    ): array {
+        $valid = [];
+        foreach ($secrets as $secret) {
+            if (is_string($secret) && strlen($secret) >= 6) {
+                $valid[] = $secret;
+            }
+        }
+        if ($valid === []) {
+            return [];
+        }
+
+        $encoded = array_map('rawurlencode', $valid);
+        $lowerEncoded = array_map(
+            static function (string $value): string {
+                return (string) preg_replace_callback(
+                    '/%[0-9A-F]{2}/',
+                    static function (array $match): string {
+                        return strtolower($match[0]);
+                    },
+                    $value
+                );
+            },
+            $encoded
+        );
+
+        return array_merge($valid, $encoded, $lowerEncoded);
     }
 
     /**
@@ -665,6 +735,8 @@ final class Doctor
     /**
      * Measures cold requests and checks the API key and the clock on the way.
      *
+     * @param list<string> $secrets
+     *
      * @return array{
      *     checks: list<array{id: string, status: string, message: string}>,
      *     latencyMs: array{cold_connect_p95: int, cold_total_p95: int}|null,
@@ -673,16 +745,21 @@ final class Doctor
      */
     private function probe(
         string $baseUrl,
+        string $displayBaseUrl,
         #[\SensitiveParameter]
         string $apiKey,
-        int $samples
+        int $samples,
+        #[\SensitiveParameter]
+        array $secrets = []
     ): array {
         $headers = ['Accept' => 'application/json'];
-        $secrets = [];
         if ($apiKey !== '') {
             $headers['Authorization'] = 'Bearer ' . $apiKey;
-            $secrets[] = $apiKey;
+            if (!in_array($apiKey, $secrets, true)) {
+                $secrets[] = $apiKey;
+            }
         }
+        $errorSecrets = self::expandUrlSecrets($secrets);
 
         $tlsConnect = [];
         $tcpRoundTrip = [];
@@ -712,7 +789,7 @@ final class Doctor
             }
 
             if ($response->isTransportError()) {
-                $errors[] = self::sanitizeText($response->getError(), $secrets);
+                $errors[] = self::sanitizeText($response->getError(), $errorSecrets);
                 continue;
             }
 
@@ -747,7 +824,7 @@ final class Doctor
             $checks[] = self::check(
                 'reachability',
                 self::FAIL,
-                sprintf('No HTTP response from %s in %d attempt(s): %s', $baseUrl, $samples, $reason)
+                sprintf('No HTTP response from %s in %d attempt(s): %s', $displayBaseUrl, $samples, $reason)
             );
 
             return ['checks' => $checks, 'latencyMs' => null, 'recommendation' => null];

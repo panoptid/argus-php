@@ -7,6 +7,22 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- Updated `SECURITY.md` to list `3.x` as the active supported major version (with
+  `2.x` and `1.x` marked unsupported) and added a test asserting `SECURITY.md` stays
+  in sync with `Client::VERSION`.
+- Clarified the `README.md` circuit breaker table for other 4xx responses (`422`,
+  `409`) to document that they reset the failure streak and close a half-open probe
+  (ignored while the breaker is actively open).
+
+### Security
+
+- `Doctor::run()` and `Doctor::probe()` now redact accepted display `baseUrl` values
+  (masking `arg_*` tokens, configured secrets and terminal control/Bidi sequences) in
+  `baseUrl` / `base_url`, `config` and `reachability` output while keeping the raw
+  normalized URL for HTTP probes.
+
 ## [3.0.0] - 2026-12-29
 
 ### Added

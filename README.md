@@ -481,7 +481,7 @@ with `isFailOpen() === true`, a `null` decision id, and a reason:
 | HTTP 200 that is not a decision | `invalid_response` | warning | counts as a failure (an HTTP 200 with a string verdict outside `allow`/`challenge`/`block` records a breaker success because Argus itself answered cleanly) |
 | HTTP 401, 403 or 404 | `http_401`, ... | **error** | opens that route's breaker for `breakerMisconfigOpenSeconds` after `breakerMisconfigurationThreshold` consecutive responses (default 2) |
 | HTTP 429 | `rate_limited` | warning | opens that route's breaker for the `Retry-After` time, capped at `breakerMaxRetryAfter` (default 30 s) |
-| Other 4xx (422 validation, 409 conflict) | `http_422`, ... | **error** | untouched (Argus is healthy; the request is wrong) |
+| Other 4xx (422 validation, 409 conflict) | `http_422`, ... | **error** | resets failure streak / closes half-open probe (Argus is healthy; the request is wrong; ignored while breaker is open) |
 | Breaker is open | `breaker_open` | none | no network call is made on that route (`lookup()` excepted, see below) |
 | Anything unexpected inside the SDK | `internal_error` | error | untouched |
 

@@ -483,4 +483,17 @@ final class ArchitectureTest extends TestCase
         $changelog = (string) file_get_contents(self::root() . '/CHANGELOG.md');
         self::assertStringContainsString('## [' . Client::VERSION . ']', $changelog, 'CHANGELOG must describe the current version');
     }
+
+    public function testSecurityPolicyListsCurrentMajorVersion(): void
+    {
+        self::assertSame(1, preg_match('/\A([0-9]+)\./', Client::VERSION, $match));
+        $major = $match[1];
+        $security = (string) file_get_contents(self::root() . '/SECURITY.md');
+
+        self::assertMatchesRegularExpression(
+            '/^\|\s*' . preg_quote($major, '/') . '\.x\s*\|\s*yes\s*\|\r?$/m',
+            $security,
+            sprintf('SECURITY.md must list %s.x as supported (matching Client::VERSION %s)', $major, Client::VERSION)
+        );
+    }
 }
