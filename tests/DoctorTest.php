@@ -427,6 +427,53 @@ final class DoctorTest extends TestCase
         );
     }
 
+    public function testAcceptedEndpointRedactsPercentEncodedConfiguredSecretWhileProbingRaw(): void
+    {
+        $apiKey = 'k+y/with=chars';
+        $encodedUpper = 'k%2By%2Fwith%3Dchars';
+        $encodedLower = 'k%2by%2fwith%3dchars';
+
+        self::assertSame(
+            'https://api.example.com/[REDACTED]',
+            Doctor::redactUrl('https://api.example.com/' . $encodedUpper, [$apiKey])
+        );
+        self::assertSame(
+            'https://api.example.com/[REDACTED]',
+            Doctor::redactUrl('https://api.example.com/' . $encodedLower, [$apiKey])
+        );
+
+        $rawBase = 'https://api.example.com/' . $encodedUpper;
+        $report = $this->doctor([
+            Response::transportError('curl error 28: failed to connect to ' . $rawBase . '/v1/netintel/8.8.8.8'),
+        ])->run([
+            'baseUrl' => $rawBase,
+            'apiKey' => $apiKey,
+            'hmacSecret' => self::SECRET,
+            'samples' => 3,
+        ]);
+
+        self::assertFalse($report['ok']);
+        self::assertSame('https://api.example.com/[REDACTED]', $report['baseUrl']);
+        self::assertSame(
+            'Endpoint https://api.example.com/[REDACTED] is acceptable.',
+            self::check($report, 'config')['message']
+        );
+        self::assertStringContainsString(
+            'No HTTP response from https://api.example.com/[REDACTED] in 3 attempt(s):',
+            self::check($report, 'reachability')['message']
+        );
+
+        $rendered = Doctor::render($report) . (string) Doctor::toJson($report);
+        self::assertStringNotContainsString($apiKey, $rendered);
+        self::assertStringNotContainsString($encodedUpper, $rendered);
+        self::assertStringNotContainsString(self::SECRET, $rendered);
+
+        self::assertCount(3, $this->transports);
+        foreach ($this->transports as $transport) {
+            self::assertSame($rawBase . '/v1/netintel/8.8.8.8', $transport->last()['url']);
+        }
+    }
+
     /**
      * @dataProvider urlsToRedact
      */

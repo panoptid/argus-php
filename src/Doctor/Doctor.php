@@ -297,7 +297,8 @@ final class Doctor
         );
         $url = (string) preg_replace('#\A((?:[A-Za-z][A-Za-z0-9+.\-]*:)?//)?[^/?\#]*@#', '$1[REDACTED]@', $url);
         $url = (string) preg_replace('/[?#].*\z/s', '?[REDACTED]', $url);
-        $url = self::maskConfiguredSecrets($url, $secrets);
+        // A URL may carry a secret verbatim or percent-encoded.
+        $url = self::maskConfiguredSecrets($url, self::expandUrlSecrets($secrets));
         $url = (string) preg_replace('/arg_[A-Za-z0-9_\-]{6,}/', '[REDACTED_KEY]', $url);
 
         return strlen($url) > 200 ? substr($url, 0, 200) . '...' : $url;
@@ -380,6 +381,45 @@ final class Doctor
         });
 
         return str_replace($masked, '[REDACTED]', $text);
+    }
+
+    /**
+     * Expands configured secrets to include their RFC 3986 percent-encoded forms
+     * (both uppercase and lowercase hex) so secrets carried in a URL are still masked.
+     *
+     * @param list<string> $secrets
+     *
+     * @return list<string>
+     */
+    private static function expandUrlSecrets(
+        #[\SensitiveParameter]
+        array $secrets
+    ): array {
+        $valid = [];
+        foreach ($secrets as $secret) {
+            if (is_string($secret) && strlen($secret) >= 6) {
+                $valid[] = $secret;
+            }
+        }
+        if ($valid === []) {
+            return [];
+        }
+
+        $encoded = array_map('rawurlencode', $valid);
+        $lowerEncoded = array_map(
+            static function (string $value): string {
+                return (string) preg_replace_callback(
+                    '/%[0-9A-F]{2}/',
+                    static function (array $match): string {
+                        return strtolower($match[0]);
+                    },
+                    $value
+                );
+            },
+            $encoded
+        );
+
+        return array_merge($valid, $encoded, $lowerEncoded);
     }
 
     /**
@@ -719,6 +759,7 @@ final class Doctor
                 $secrets[] = $apiKey;
             }
         }
+        $errorSecrets = self::expandUrlSecrets($secrets);
 
         $tlsConnect = [];
         $tcpRoundTrip = [];
@@ -748,7 +789,7 @@ final class Doctor
             }
 
             if ($response->isTransportError()) {
-                $errors[] = self::sanitizeText($response->getError(), $secrets);
+                $errors[] = self::sanitizeText($response->getError(), $errorSecrets);
                 continue;
             }
 
