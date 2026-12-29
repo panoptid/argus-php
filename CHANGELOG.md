@@ -7,6 +7,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-12-30
+
 ### Changed
 
 - Updated `SECURITY.md` to list `3.x` as the active supported major version (with
@@ -328,7 +330,8 @@ First public release of `panoptid/argus-php`.
 - Secrets are redacted from logs, `var_dump()` output and, on PHP 8.2 and later,
   stack traces (`#[\SensitiveParameter]`).
 
-[Unreleased]: https://github.com/panoptid/argus-php/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/panoptid/argus-php/compare/v3.0.1...HEAD
+[3.0.1]: https://github.com/panoptid/argus-php/compare/v3.0.0...v3.0.1
 [3.0.0]: https://github.com/panoptid/argus-php/compare/v2.3.0...v3.0.0
 [2.3.0]: https://github.com/panoptid/argus-php/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/panoptid/argus-php/compare/v2.1.0...v2.2.0
